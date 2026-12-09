@@ -12,7 +12,7 @@ description: >
   hours runs your standing watches and stays silent unless something needs you. Edit the settings
   in plain words with /notify, including corrections with a reason. Money and approval sends are
   locked: they always reach you. Never messages anyone but you and approves nothing.
-author: AXIOM
+author: Deploy Axiom
 license: MIT
 tags: [notifications, escalation, triage, kanban, orchestrator, presence]
 requires_hermes: ">=0.23.3"
