@@ -10,7 +10,7 @@ When you run a team of Hermes agents, everything wants your attention: a card wa
 
 It keeps two rhythms. A **morning brief** (7:30 AM by default) lists what is waiting on you and the items that could wait. A **check every few hours** (3 by default) runs your standing watches and stays silent unless something needs you. Between briefs you hear only about what can't wait.
 
-It never messages anyone but you, and it approves nothing. Sends to anyone else still go through your normal approval rules.
+It never messages anyone but you. It can record the orchestrator's yes or no on an agent's request, under limits you set; it never sends or runs anything itself.
 
 ## Settings, in plain words
 
@@ -47,6 +47,7 @@ levels:
   cron_error: digest
   inbound_person: digest     # a message from someone listed under people
   responsibility: interrupt  # a standing watch was breached
+  reply_to_ask: interrupt    # someone answered a question you asked
   other: digest
 
 # These reach you even if the orchestrator handled them, and even in quiet hours.
@@ -121,7 +122,7 @@ Only a desktop, TUI or CLI session can be the live session. A gateway chat never
 
 **The morning brief** comes once a day at `brief.time` (7:30 AM local by default), in the chat you're in if you're at the computer, otherwise your phone chat. It has:
 
-- **Waiting on you:** every Kanban card blocked on a person right now (the first 15 listed, the rest counted), by its card code (a leading tag like `A101`, otherwise the card id), with how long it has waited. Cards waiting on another card, or on a flaky retry, aren't listed, because they aren't waiting on you.
+- **Waiting on you:** every Kanban card blocked on a person right now (the first 15 listed, the rest counted), by its card code (a leading tag like `A101`, otherwise the card id), with how long it has waited. Cards waiting on another card, or on a flaky retry, or parked on an approval ask, aren't listed; they are counted in one "Parked" line. If your agents also block cards on other people, set `boss_names` in the plugin settings to what they call you (`["Morgan"]`). Then only cards whose reason names you are listed ("Morgan: pick a date", "waiting on Morgan").
 - **For you:** everything set to `digest`, everything held overnight by quiet hours, and anything the orchestrator passed on without urgency.
 - **Handled for you:** money and approval items the orchestrator dealt with itself that no brief has shown yet. Each is shown once (see locked floors).
 - **Alerts:** how many times you were interrupted yesterday and so far today. This is the approval-fatigue counter: if the number is high, tell the desk what could have waited.
@@ -129,6 +130,34 @@ Only a desktop, TUI or CLI session can be the live session. A gateway chat never
 Installing the desk never replays a brief it missed: installed after today's brief time, the first brief is tomorrow's; installed before it, today's. A morning with nothing at all to say (nothing waiting, nothing held, nothing handled, no alerts yesterday) gets no brief. Turning the brief off needs at least one `digest_times` slot, so digest items always have somewhere to go.
 
 **The regular check** runs every `check_every_hours` (3 by default). It evaluates your standing watches. A check never sends anything by itself. A breached watch becomes an escalation like any other: it reaches the orchestrator first, then follows your settings. When nothing is breached, you hear nothing.
+
+## Items that wait for your own words (T2)
+
+Some items need you and nobody else. The desk calls these T2: a client escalation that didn't come from a Kanban card, a support ticket on your list, an approval ask the orchestrator forwarded, or a blocked card whose title carries the tag `(T2)`, `T2:` or `T2 ·` or whose block reason starts with `T2:`. A card that only mentions T2 isn't tagged.
+
+A T2 item skips triage and is told to you now (quiet hours still apply). If you haven't answered after 4 hours it is repeated once. After that it sits at the top of every morning brief under "Your list". Timeouts, digests and briefs never close it. It closes when the orchestrator calls `front_desk_triage` with `handled` and a `quote` of your own words, or when its card is done or archived on the board.
+
+## Approval asks
+
+One way for a helper agent to ask before it acts: `front_desk_escalate(kind="approval_ask", class, target, title, preview, evidence, card, owner_item)`. The class is `send`, `spend`, `spin` (deploy or change settings), `scrub` (delete or change data) or `rules`.
+
+- The ask is one row in `~/.hermes/axiom/approvals.jsonl`: append-only, readable only by you, shared by every profile. The preview is kept only as a sha256. The agent parks its card with the reason `ASK-xxxxxxxx: ...`.
+- The orchestrator decides with `front_desk_verdict`: `approve` or `refuse`, naming the rule it rests on, or `forward` to you. Approve and refuse comment on the agent's card and unblock it. An ask never times out to you; after 15 minutes without a verdict it is put before the orchestrator once more.
+- `owner_item` is a number from your own list of things only you decide. An ask that carries one, or has class `rules`, can't be approved by the orchestrator. It can only be forwarded or refused.
+- A forward becomes a T2 item. It closes with `verdict="owner_answer"`, your exact words, and what they decide.
+- Only the profile named in `orchestrator_profile` gives verdicts, never a delegated sub-agent or a Kanban worker, and never on its own ask. The one exception is an ask filed by one of its own Kanban workers, approved from a session that isn't a worker.
+
+Verdict rows are signed with a key kept next to the ledger (`approvals.key`, 0600). [Gatekeeper](https://github.com/percyhendrux123-prog/hermes-gatekeeper) can use a signed approval to let one held send through, once. Front Desk itself never sends or runs the approved action.
+
+This keeps agents that follow the rules in line. It isn't a sandbox: a program running as you can read the key and sign its own approval.
+
+## Support promise timers
+
+`front_desk_support` (or `hermes front-desk support open|ack|resolve|list`) records a ticket's clock: acknowledged within 15 minutes, day or night; tickets an agent can resolve, within 4 business hours; tickets on your list, by the end of the next business day (those also come to you now as T2). Business hours are Monday to Saturday, 9:00 to 18:00 in the desk's timezone, set in `front_desk/support.py`. A missed promise becomes one escalation to the orchestrator. It records times only and sends nothing to anyone.
+
+## Replies you are waiting for
+
+A script of yours that can read a message store can drop a JSON file in `<hermes home>/plugin-data/front-desk/drops/` when someone answers a question you asked: `{"key": "reply-1", "title": "Dana answered: yes", "at": 1767225600, "origin": "<session that asked>"}`. You and the session that asked are told at once, without triage; quiet hours apply. A file found more than 6 hours late is logged, not sent to your phone. The desk deletes each file it has read and renames a broken one to `.bad`.
 
 ## Standing watches (responsibilities)
 
@@ -191,6 +220,8 @@ Tools for the orchestrator and for other lanes:
 
 - `front_desk_escalate(category, title, detail?, ref?, person?, key?)`: any agent hands an escalation to the desk instead of messaging you itself.
 - `front_desk_triage(event_id, decision, note?, urgent?)`: the orchestrator's call, `handled` or `tell_boss`. Only a person's own session can triage; Kanban workers and scheduled runs are refused.
+- `front_desk_verdict(ask_id, verdict, gate_rule?, owner_item?, note?, quote?, owner_decision?)`: the orchestrator's decision on an approval ask.
+- `front_desk_support(action, ref?, tier?, title?, note?)`: support promise timers.
 - `front_desk_status()`: counts, presence, and the last ten escalations.
 
 For scripts: `hermes front-desk escalate --category cron_error --title "Backup failed"`, plus `hermes front-desk status`, `hermes front-desk settings`, `hermes front-desk brief` (preview the brief; sends nothing) and `hermes front-desk check` (run the watches now).
@@ -203,14 +234,16 @@ For scripts: `hermes front-desk escalate --category cron_error --title "Backup f
 
 What it reads, writes and runs, checked against the code. The same facts in one sentence, as used in the plugin catalog entry, are in `CATALOG-DISCLOSURE.txt`.
 
-- **Writes** inside its data dir `<hermes home>/plugin-data/front-desk/`: `desk.db` (SQLite: escalation titles, short details, decisions, timestamps, daily alert counts, a pending rule offer) and `settings.yaml` (+ `settings.yaml.bak`). `settings_path` can point the settings elsewhere.
-- **Writes to the Kanban board** only for a watch you marked `card: true`: one unassigned card per watch and a comment per breach, through the host's own `kanban_db.create_task` / `add_comment` (never raw SQL). Nothing else on the board is ever changed.
-- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, statuses, block reasons, summaries), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
+- **Writes** inside its data dir `<hermes home>/plugin-data/front-desk/`: `desk.db` (SQLite: escalation titles, short details, decisions, timestamps, daily alert counts, a pending rule offer, your quoted answers to T2 items, support ticket ids, titles and times) and `settings.yaml` (+ `settings.yaml.bak`). `settings_path` can point the settings elsewhere.
+- **Writes** outside it: `~/.hermes/axiom/approvals.jsonl` (or `ledger_path`) and `approvals.key` beside it, once an approval ask is filed. The ledger holds asks, verdicts and your quoted answers.
+- **Writes to the Kanban board** through the host's own functions (never raw SQL): for a watch you marked `card: true`, one unassigned card per watch and a comment per breach; for an approval ask, a comment with the verdict on the asker's card, and unblocking that card if it is blocked. Nothing else on the board is ever changed.
+- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, the first 4,000 characters of a card's text for matching only, statuses, block reasons, summaries, worker process ids), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
 - **Inbound messages:** the `pre_gateway_dispatch` hook only observes. It never skips or rewrites a message, and it stores the name you gave that person and the chat id, never the message text. It records only senders you listed under `people`.
 - **Sends:** only through `ctx.inject_message`, and only to the orchestrator's live session or the phone chat you configured. It never auto-picks a chat.
 - **Background work:** a short-lived thread runs one poll-and-deliver pass. It starts from a Kanban dispatcher tick, a turn or an inbound gateway message, at most every 20 seconds. A board event (`kanban_task_blocked` / `kanban_task_completed`) or a `front_desk_escalate` call starts one right away. There is never more than one pass at a time, no long-running thread, and no timer of its own. The gateway hook only puts the sender on an in-memory queue. That pass does the matching and storing, so the hook never touches disk.
-- **None of:** network calls, shell commands, subprocesses, Hermes child sessions, credentials, telemetry, approvals, or edits to Hermes config.
-- **Private imports**, each wrapped so it fails open: `hermes_cli.plugin_session.session_key()` (the routing key for the live session; v0.23.3 has no public form of it), `hermes_cli.kanban_db.kanban_db_path()` (where the board is; falls back to `<hermes home>/kanban.db`), `hermes_cli.kanban_db.create_task` / `add_comment` with `hermes_cli.kanban_db_connect.connect_closing` (watch cards only; no public plugin API for Kanban writes exists yet, and without them watch cards are simply off), `hermes_constants.get_hermes_home()` (falls back to `$HERMES_HOME` or `~/.hermes`) and `plugins.plugin_storage.plugin_data_dir()` (falls back to `<hermes home>/plugin-data/front-desk`; the public `ctx.state.data_dir` points at a differently named `plugin-data/agent-plugin-…` directory, so switching to it would orphan existing settings and history).
+- **Runs** one command: `/bin/ps`, when `front_desk_verdict` is called, to check that the session wasn't started by a Kanban worker. If the check fails, the verdict is refused.
+- **None of:** network calls, Hermes child sessions, telemetry, or edits to Hermes config. The only secret it holds is the ledger key it creates.
+- **Private imports**, each wrapped so it fails open: `hermes_cli.plugin_session.session_key()` (the routing key for the live session; v0.23.3 has no public form of it), `hermes_cli.kanban_db.kanban_db_path()` (where the board is; falls back to `<hermes home>/kanban.db`), `hermes_cli.profiles.current_profile_name()` (whose session this is; falls back to `$HERMES_PROFILE_NAME`), `hermes_cli.kanban_db.create_task` / `add_comment` / `unblock_task` with `hermes_cli.kanban_db_connect.connect_closing` (watch cards and verdicts only; no public plugin API for Kanban writes exists yet, and without them watch cards are simply off), `hermes_constants.get_hermes_home()` (falls back to `$HERMES_HOME` or `~/.hermes`) and `plugins.plugin_storage.plugin_data_dir()` (falls back to `<hermes home>/plugin-data/front-desk`; the public `ctx.state.data_dir` points at a differently named `plugin-data/agent-plugin-…` directory, so switching to it would orphan existing settings and history).
 
 ## Not covered
 
@@ -225,9 +258,13 @@ What it reads, writes and runs, checked against the code. The same facts in one 
 uv run --no-project --python 3.12 --with pyyaml --with ruamel.yaml==0.18.16 python -m unittest discover -s tests
 ```
 
-The settings file is read with PyYAML when it's installed, otherwise with ruamel.yaml, which Hermes itself depends on (a v0.23.3 install has ruamel.yaml and no PyYAML), using YAML 1.1 rules so `brief: off` still means off. On a bare Python with neither (`python3 -m unittest discover -s tests`), the tests that need a parser skip with the command above and the rest run. There the desk reads and writes its settings as JSON, which is valid YAML, and hand-written YAML fails loud with that reason. The suite starts no subprocesses, so no test can crash a real Python process.
+The settings file is read with PyYAML when it's installed, otherwise with ruamel.yaml, which Hermes itself depends on (a v0.23.3 install has ruamel.yaml and no PyYAML), using YAML 1.1 rules so `brief: off` still means off. On a bare Python with neither (`python3 -m unittest discover -s tests`), the tests that need a parser skip with the command above and the rest run. There the desk reads and writes its settings as JSON, which is valid YAML, and hand-written YAML fails loud with that reason. 
 
 The suite covers routing to the live session, every settings level, quiet hours (including wrap past midnight), overrides, presence present/away/unknown in both modes, the v0.23.3 degraded path, feature detection, board and cron intake, dedupe (one escalation never alerts twice), delivery retries, the `/notify` phrases, the morning brief (time, once a day, contents, phone when away, off), the regular check (silent when nothing is breached, its interval, dedupe per breach), standing watches (parsing, refusals, filters, people, answered, watch cards), corrections (phrases, offer, yes, undo, expiry, always-interrupt conflicts), locked floors on every path, the alert counter, and the plugin wiring against stubbed hosts.
+
+## Security
+
+Report a way past a verdict rule or a wrong delivery privately: see [SECURITY.md](SECURITY.md).
 
 ## License
 
