@@ -138,7 +138,8 @@ class Proof(unittest.TestCase):
         ctx, p, _ = self.plugin()
         shown = ctx.hooks["pre_llm_call"](user_message="hi", platform="desktop")
         home = Path(os.environ["HERMES_HOME"])
-        found = "".join(f.read_bytes().decode("utf-8", "replace") for f in home.rglob("*") if f.is_file())
+        with p._pump_lock:  # the background pass is done, so its database files hold still
+            found = "".join(f.read_bytes().decode("utf-8", "replace") for f in home.rglob("*") if f.is_file())
         (seen, _), = p.tickets._held.values()
         for form in (repr(seen), "verdict_proof", "last_input"):
             self.assertNotIn(form, found + str(shown) + str(dict(os.environ)))
