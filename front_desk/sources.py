@@ -7,6 +7,7 @@ that lane never loads this plugin. Read-only: the desk never writes to either fi
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
@@ -18,6 +19,32 @@ KANBAN_KINDS = ("blocked", "completed", "review_requested", "crashed", "gave_up"
 CRON_OK = {None, "ok", "cancelled", "skipped", "silent"}
 DESK_AUTHOR = "front-desk"   # cards the desk itself made (watch cards) are never its own intake
 WAITING_ON_BOSS = (None, "", "needs_input", "capability")
+_ACTOR: dict = {}
+
+
+def _boss_actor(names: tuple):
+    """Matches a block reason that names the boss as the one who has to act. A name counts at the
+    start of the reason or of any sentence in it ("Staged. Morgan: (1) ...")."""
+    rx = _ACTOR.get(names)
+    if rx is None:
+        n = "(?:" + "|".join(re.escape(x) for x in names) + ")"
+        rx = _ACTOR[names] = re.compile(
+            rf"\bNEED\s+{n}:|(?:^|[.!?]\s)\s*{n}\s*[:,(]|\bwait(s|ing)? on {n}\b|"
+            rf"\b{n}(\s+must|\s+to\s+\w+|'s (click|yes|answer|go))", re.IGNORECASE)
+    return rx
+
+
+# a worker parked on its approval ask blocks with reason "ASK-xxxxxxxx: ...". The ask is already
+# a desk item for the orchestrator, so the block is logged, never a second ping.
+ASK_PARK = re.compile(r"^ASK-[0-9a-f]{8}\b")
+
+
+def waits_on_boss(kind: Any, reason: Any, names: tuple = ()) -> bool:
+    """With ``boss_names`` set, only a needs_input/capability block whose reason names the boss counts.
+    With none set, every card blocked on a person counts, except one parked on an approval ask."""
+    if not names:
+        return kind in WAITING_ON_BOSS and not ASK_PARK.match(str(reason or ""))
+    return kind in ("needs_input", "capability") and bool(_boss_actor(tuple(names)).search(str(reason or "")))
 
 
 def _has_col(con, table: str, col: str) -> bool:
@@ -44,8 +71,9 @@ def poll_kanban(db_path: Path, cursor: Optional[int], settings: dict) -> tuple[l
             return [], int(top)
         marks = ",".join("?" for _ in KANBAN_KINDS)
         by = "COALESCE(t.created_by, '')" if _has_col(con, "tasks", "created_by") else "''"
+        body = "COALESCE(t.body, '')" if _has_col(con, "tasks", "body") else "''"
         rows = con.execute(
-            f"""SELECT e.id, e.task_id, e.run_id, e.kind, e.payload, t.title, t.assignee
+            f"""SELECT e.id, e.task_id, e.run_id, e.kind, e.payload, t.title, t.assignee, {body}
                 FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id
                 WHERE e.id > ? AND e.kind IN ({marks}) AND {by} != ?
                 ORDER BY e.id LIMIT 500""",
@@ -55,15 +83,33 @@ def poll_kanban(db_path: Path, cursor: Optional[int], settings: dict) -> tuple[l
     finally:
         con.close()
     out: list[Event] = []
-    for eid, task_id, _run, kind, payload, title, assignee in rows:
+    for eid, task_id, _run, kind, payload, title, assignee, tbody in rows:
         try:
             p = json.loads(payload or "{}")
         except ValueError:
             p = {}
         ev = _kanban_event(eid, task_id, kind, p, title or task_id, assignee or "", settings)
         if ev is not None:
+            ev.match_text = str(tbody or "")[:4000]  # matching only (reply_to_ask dedupe), never stored
             out.append(ev)
     return out, int(top)
+
+
+def card_statuses(db_path: Optional[Path], task_ids: list) -> dict:
+    """live board status per card id, read-only. A card missing from the board is left out;
+    an unreadable board returns {} (callers then act as before: fail open, never silently drop)."""
+    ids = [t for t in dict.fromkeys(task_ids) if t]
+    if db_path is None or not ids or not Path(db_path).exists():
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            marks = ",".join("?" for _ in ids)
+            return {r[0]: r[1] for r in con.execute(f"SELECT id, status FROM tasks WHERE id IN ({marks})", ids)}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
 
 
 def _kanban_event(eid, task_id, kind, p, title, assignee, settings) -> Optional[Event]:
@@ -85,12 +131,15 @@ def _kanban_event(eid, task_id, kind, p, title, assignee, settings) -> Optional[
         verb = {"crashed": "crashed", "gave_up": "gave up after retries", "timed_out": "timed out",
                 "block_loop_detected": "keeps getting re-blocked"}[kind]
     text = f"{title} {detail}"
-    return Event(
+    ev = Event(
         key=f"kanban:{eid}",
         category=classify(base, text, settings),
-        title=f"Card {task_id} ({assignee or 'unassigned'}) {verb}: {_short(title, 120)}",
+        title=f"Card {task_id} ({assignee or 'unassigned'}) {verb}: {_short(title, 300)}",
         detail=detail, source="kanban", ref=task_id, person=match_person(text, settings),
     )
+    if kind == "blocked" and ASK_PARK.match(detail):
+        ev.category, ev.level = "card_needs_input", "log"  # parked on an approval ask; the ask itself is the desk item
+    return ev
 
 
 def poll_cron(jobs_path: Path, seen: Optional[dict], settings: dict) -> tuple[list[Event], dict]:
@@ -126,35 +175,77 @@ def poll_cron(jobs_path: Path, seen: Optional[dict], settings: dict) -> tuple[li
     return out, seen
 
 
-def blocked_on_boss(db_path: Path) -> list[dict]:
-    """Cards blocked on a person right now (needs_input / capability / unspecified), with when
-    they were blocked. Read-only. Waiting on another card or a flaky failure is not the boss's."""
+def blocked_split(db_path: Path, names: tuple = ()) -> tuple[list[dict], int]:
+    """(cards waiting on the boss, count of every other blocked card). Read-only.
+
+    Waiting is decided by waits_on_boss. Everything else blocked (timed holds created blocked,
+    dependencies, flaky failures and, with ``names``, waits on other people or agents) is Parked:
+    counted, not listed."""
     if db_path is None or not Path(db_path).exists():
-        return []
+        return [], 0
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
     try:
         by = "COALESCE(t.created_by, '')" if _has_col(con, "tasks", "created_by") else "''"
+        made = "t.created_at" if _has_col(con, "tasks", "created_at") else "0"
         rows = con.execute(
-            f"""SELECT t.id, t.title, e.id, e.created_at, e.payload
-               FROM tasks t JOIN task_events e ON e.id = (
+            f"""SELECT t.id, t.title, e.id, COALESCE(e.created_at, {made}), e.payload
+               FROM tasks t LEFT JOIN task_events e ON e.id = (
                    SELECT MAX(id) FROM task_events WHERE task_id = t.id AND kind = 'blocked')
                WHERE t.status = 'blocked' AND {by} != ?
-               ORDER BY e.created_at""",
+               ORDER BY 4""",
             (DESK_AUTHOR,),
         ).fetchall()
     except sqlite3.Error:
-        return []
+        return [], 0
     finally:
         con.close()
     from .watches import card_code
-    out = []
+    out, parked = [], 0
     for task_id, title, eid, created, payload in rows:
         try:
-            kind = (json.loads(payload or "{}") or {}).get("kind")
+            p = json.loads(payload or "{}") or {}
         except ValueError:
-            kind = None
-        if kind not in WAITING_ON_BOSS:
+            p = {}
+        if eid is None or not waits_on_boss(p.get("kind"), p.get("reason"), names):
+            parked += 1
             continue
         out.append({"task_id": task_id, "code": card_code(task_id, title or ""), "title": title or task_id,
-                    "since": float(created), "block_event_id": int(eid)})
+                    "since": float(created or 0), "block_event_id": int(eid)})
+    return out, parked
+
+
+def blocked_on_boss(db_path: Path, names: tuple = ()) -> list[dict]:
+    """Cards blocked on the boss right now (see blocked_split), with when they were blocked."""
+    return blocked_split(db_path, names)[0]
+
+
+def poll_drops(drop_dir: Optional[Path]) -> list[tuple[Path, Event]]:
+    """Escalations a script dropped as JSON files (a reply to a question we asked arrived).
+
+    A file is the hand-off between a process that can read the message store and the desk, which
+    may run in a process that can't. Each file is one event; the caller deletes it once ingested.
+    A file that isn't valid is moved aside as ``*.bad`` so it never blocks the rest."""
+    if drop_dir is None or not Path(drop_dir).is_dir():
+        return []
+    out: list[tuple[Path, Event]] = []
+    for p in sorted(Path(drop_dir).glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            cat = str(d.get("category") or "reply_to_ask")
+            key, title = str(d["key"]), str(d["title"])
+        except (OSError, ValueError, KeyError, TypeError):
+            try:
+                p.rename(p.with_suffix(".bad"))
+            except OSError:
+                pass
+            continue
+        rows = tuple(int(r) for r in (d.get("rows") or []) if str(r).isdigit())
+        try:
+            dropped_at = float(d.get("at") or 0)
+        except (TypeError, ValueError):
+            dropped_at = 0.0
+        out.append((p, Event(key=key, category=cat, title=_short(title, 300), detail=_short(d.get("detail"), 900),
+                             source=str(d.get("source") or "drop"), ref=str(d.get("ref") or ""),
+                             person=str(d.get("person") or ""), origin=str(d.get("origin") or ""), rows=rows,
+                             since=dropped_at)))
     return out

@@ -1,0 +1,291 @@
+"""one approval-ask path and one verdict ledger.
+
+A sub-agent asks (``front_desk_escalate`` kind ``approval_ask``); the orchestrator decides with
+``front_desk_verdict``: approve, refuse or forward. Forwarded asks are the boss's list (his own
+numbered list) and close only with his own words quoted in a second row.
+
+The ledger is one append-only JSON-lines file, owner-only (0600), shared by every profile so an ask
+from any lane reaches the orchestrator's desk. No secrets and no message bodies: a preview is kept
+only as a sha256. Pure functions plus one file writer; no Hermes imports.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable, Optional
+
+LEDGER = Path("~/.hermes/axiom/approvals.jsonl").expanduser()
+KEY_NAME = "approvals.key"        # signing key next to the ledger; verdict rows are HMAC-signed
+CLASSES = ("send", "spend", "spin", "scrub", "rules")
+VERDICTS = ("approve", "refuse", "forward")
+OWNER_ITEMS = range(1, 100)      # the owner's own numbered list of things only he decides
+ALWAYS_FORWARD = {"rules"}       # 2b: the orchestrator decides no rule change alone
+ASK_ID = re.compile(r"^ASK-[0-9a-f]{8}$")
+VERDICT_SLA_S = 15 * 60          # a verdict within 15 minutes
+CLIP = 200
+
+
+class AskError(ValueError):
+    pass
+
+
+def new_ask_id() -> str:
+    return "ASK-" + secrets.token_hex(4)
+
+
+def _clip(v: Any, n: int = CLIP) -> str:
+    s = " ".join(str(v or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _iso(t: float, tz=None) -> str:
+    return datetime.fromtimestamp(t, tz or datetime.now().astimezone().tzinfo).isoformat(timespec="seconds")
+
+
+def _evidence(ev: Any) -> list[str]:
+    if ev is None:
+        return []
+    items = ev if isinstance(ev, (list, tuple)) else [ev]
+    return [_clip(x, 160) for x in items if str(x or "").strip()][:10]
+
+
+def append(row: dict, path: Path = LEDGER) -> dict:
+    """Append one row. O_APPEND under an exclusive lock; the file is created 0600 and kept 0600."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    return row
+
+
+def key_path(ledger: Path = LEDGER) -> Path:
+    return Path(ledger).parent / KEY_NAME
+
+
+def load_key(ledger: Path = LEDGER, create: bool = False) -> Optional[bytes]:
+    """The ledger signing key; created 0600 on first use when ``create``. Gatekeeper verifies with it,
+    so a row written by anything but this module approves nothing."""
+    p = key_path(ledger)
+    if not p.exists() and create:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            try:
+                os.write(fd, secrets.token_hex(32).encode("ascii"))
+            finally:
+                os.close(fd)
+    try:
+        data = p.read_bytes().strip()
+    except OSError:
+        return None
+    return data if len(data) >= 32 else None
+
+
+def signature(row: dict, key: bytes) -> str:
+    """HMAC-SHA256 over the row without its sig, canonical JSON (gatekeeper approval.signature)."""
+    body = {k: v for k, v in row.items() if k != "sig"}
+    blob = json.dumps(body, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return hmac.new(key, blob.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sign(row: dict, key: Optional[bytes]) -> dict:
+    if key:
+        row["sig"] = signature(row, key)
+    return row
+
+
+def owner_fields(d: dict) -> dict:
+    """A copy with ``<name>_item``, ``<name>_decision`` and ``<name>_answer`` read as ``owner_*``.
+
+    Older ledgers named these after the owner. An item is never dropped: that would make an ask on
+    the owner's own list look like one the orchestrator may approve."""
+    out = {}
+    for k, v in d.items():
+        for tail in ("_item", "_decision"):
+            if isinstance(k, str) and k.endswith(tail) and (v or "owner" + tail not in d):
+                k = "owner" + tail
+        if k in ("row", "verdict") and isinstance(v, str) and v.endswith("_answer"):
+            v = "owner_answer"
+        if k not in out or v:
+            out[k] = v
+    return out
+
+
+def read(path: Path = LEDGER, offset: int = 0) -> tuple[list[dict], int]:
+    """Rows from byte ``offset`` to the last complete line, and the new offset. Bad lines skipped."""
+    path = Path(path)
+    if not path.exists():
+        return [], 0
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if offset > size:  # file replaced or truncated (append-only should prevent this): start over
+            offset = 0
+        f.seek(offset)
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    out = []
+    for raw in data[: end + 1].splitlines():
+        try:
+            r = json.loads(raw)
+            if isinstance(r, dict):
+                out.append(owner_fields(r))
+        except ValueError:
+            continue
+    return out, offset + end + 1
+
+
+def state(rows: Iterable[dict], ask_id: str) -> dict:
+    """{'ask': row|None, 'verdict': row|None, 'answer': row|None} for one ask id."""
+    st: dict = {"ask": None, "verdict": None, "answer": None}
+    for r in rows:
+        if r.get("ask_id") != ask_id:
+            continue
+        kind = r.get("row")
+        if kind == "ask" and st["ask"] is None:
+            st["ask"] = r
+        elif kind == "verdict" and st["verdict"] is None:
+            st["verdict"] = r
+        elif kind == "owner_answer" and st["answer"] is None:
+            st["answer"] = r
+    return st
+
+
+def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: str = "") -> dict:
+    cls = str(args.get("class") or args.get("ask_class") or "").strip().lower()
+    if cls not in CLASSES:
+        raise AskError(f"class must be one of {', '.join(CLASSES)}")
+    target = _clip(args.get("target"), 120)
+    if not target:
+        raise AskError("target is required (who or what the action touches, screen names only)")
+    title = _clip(args.get("title"), 300)
+    if not title:
+        raise AskError("title is required (one plain line: what you want to do)")
+    item = args.get("owner_item")
+    try:
+        item = int(item) if item not in (None, "", 0, "0") else None
+    except (TypeError, ValueError):
+        raise AskError("owner_item must be the number of an item on the owner's own list, 1-99")
+    if item is not None and item not in OWNER_ITEMS:
+        raise AskError("owner_item must be 1-99")
+    preview = str(args.get("preview") or "")
+    return {
+        "row": "ask", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": new_ask_id(),
+        "from": _clip(from_profile, 60) or "unknown", "card": _clip(args.get("card") or args.get("ref"), 40),
+        "class": cls, "target": target, "title": title,
+        "preview_sha256": hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else "",
+        "evidence": _evidence(args.get("evidence")), "owner_item": item,
+        "asker_task": _clip(asker_task, 40),
+    }
+
+
+def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int], gate_rule: str,
+                  quote: str = "", decision: str = "", self_ok: bool = False) -> Optional[str]:
+    """The hard lines. None = allowed; else the plain-English reason it is not."""
+    ask = st.get("ask")
+    if ask is None:
+        return "no such ask in the ledger"
+    if verdict == "owner_answer":
+        v = st.get("verdict")
+        if not v or v.get("verdict") != "forward":
+            return "only a forwarded ask takes the boss's answer"
+        if st.get("answer"):
+            return "this ask already has the boss's answer"
+        if not quote.strip():
+            return "the boss's answer is recorded only with his own words quoted"
+        if decision not in ("approve", "refuse"):
+            return "owner_decision must be 'approve' or 'refuse' (what his words decide)"
+        return None
+    if verdict not in VERDICTS:
+        return f"verdict must be one of {', '.join(VERDICTS)} or owner_answer"
+    if st.get("verdict"):
+        return f"this ask was already decided ({st['verdict'].get('verdict')})"
+    if verdict == "forward":
+        if owner_item not in OWNER_ITEMS:
+            return "a forward names the owner-only item it falls under (owner_item 1-99)"
+        return None
+    if verdict == "approve":
+        # the orchestrator may approve an ask filed by one of its own
+        # kanban workers, from its own (non-worker) session. Never one it filed in that session.
+        if ask.get("from") == by and not (self_ok and str(ask.get("asker_task") or "").strip()):
+            return ("an orchestrator never approves its own ask: forward it to the boss, or refuse "
+                    "(withdraw) it")
+        if ask.get("owner_item") or ask.get("class") in ALWAYS_FORWARD:
+            return "this ask is on the boss's list: forward it (owner_item) or refuse it"
+    if not gate_rule.strip():
+        return "name the rule this verdict rests on (gate_rule)"
+    return None
+
+
+def make_verdict(st: dict, verdict: str, *, by: str, now: float, gate_rule: str = "", note: str = "",
+                 evidence: Any = None, owner_item: Optional[int] = None, until: str = "", tz=None) -> dict:
+    ask = st["ask"]
+    return {
+        "row": "verdict", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": ask["ask_id"],
+        "from": ask.get("from", ""), "card": ask.get("card", ""), "class": ask.get("class", ""),
+        "target": ask.get("target", ""), "gate_rule": _clip(gate_rule, 160), "verdict": verdict, "by": by,
+        "evidence": _evidence(evidence) or ([f"preview sha256:{ask['preview_sha256']}"]
+                                            if ask.get("preview_sha256") else []),
+        "until": _clip(until, 80) or ("one execution" if verdict == "approve" else ""),
+        "owner_item": owner_item if verdict == "forward" else ask.get("owner_item"),
+        "note": _clip(note, 300),
+        # what gatekeeper needs, inside the signed row (the ask row itself is unsigned).
+        "send_keys": [e for e in ask.get("evidence") or [] if str(e).startswith("send_key:")],
+        "asker_task": ask.get("asker_task", ""),
+        "self_approved": verdict == "approve" and ask.get("from") == by,
+    }
+
+
+def make_answer(st: dict, *, by: str, now: float, quote: str, decision: str, note: str = "", tz=None) -> dict:
+    ask = st["ask"]
+    return {
+        "row": "owner_answer", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": ask["ask_id"],
+        "card": ask.get("card", ""), "class": ask.get("class", ""), "target": ask.get("target", ""),
+        "verdict": decision, "by": "owner", "recorded_by": by, "quote": str(quote).strip()[:2000],
+        "owner_item": st["verdict"].get("owner_item"), "note": _clip(note, 300),
+        "send_keys": [e for e in ask.get("evidence") or [] if str(e).startswith("send_key:")],
+    }
+
+
+def counts(rows: Iterable[dict], since: float = 0.0) -> dict:
+    """Verdict counts for a summary: approved, refused, forwarded, answered, open asks."""
+    rows = list(rows)
+    out = {"asks": 0, "approve": 0, "refuse": 0, "forward": 0, "owner_answer": 0, "open": 0, "awaiting_owner": 0}
+    decided = {r.get("ask_id") for r in rows if r.get("row") == "verdict"}
+    answered = {r.get("ask_id") for r in rows if r.get("row") == "owner_answer"}
+    forwarded = {r.get("ask_id") for r in rows if r.get("row") == "verdict" and r.get("verdict") == "forward"}
+    for r in rows:
+        t = float(r.get("t") or 0)
+        kind = r.get("row")
+        if kind == "ask":
+            if t >= since:
+                out["asks"] += 1
+            if r.get("ask_id") not in decided:
+                out["open"] += 1
+        elif kind == "verdict" and t >= since and r.get("verdict") in VERDICTS:
+            out[r["verdict"]] += 1
+        elif kind == "owner_answer" and t >= since:
+            out["owner_answer"] += 1
+    out["awaiting_owner"] = len(forwarded - answered)
+    return out

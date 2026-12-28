@@ -14,7 +14,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
-from .front_desk import notify_cmd, settings as settings_mod
+from .front_desk import approvals as _approvals, notify_cmd, settings as settings_mod
+from .front_desk import workerguard as _workerguard
 from .front_desk.desk import Board, Desk
 from .front_desk.policy import Event, classify, match_person
 from .front_desk.presence import detect_viewers_fn
@@ -53,6 +54,15 @@ def _data_dir() -> Path:
         return d
 
 
+def _profile() -> str:
+    """The profile this call runs for (the kanban dispatcher pins it on workers)."""
+    try:
+        from hermes_cli.profiles import current_profile_name
+        return current_profile_name("default") or "default"
+    except Exception:
+        return (os.environ.get("HERMES_PROFILE_NAME") or os.environ.get("HERMES_PROFILE") or "default").strip()
+
+
 def _kanban_db() -> Optional[Path]:
     try:
         from hermes_cli.kanban_db import kanban_db_path
@@ -83,6 +93,17 @@ class KanbanBoard(Board):
         with self.kbc.connect_closing(self.db_path) as conn:
             self.kb.add_comment(conn, card_id, "front-desk", body)
 
+    def unblock(self, card_id: str) -> bool:
+        """release a card parked on its approval ask. Only a card that is blocked right now."""
+        fn = getattr(self.kb, "unblock_task", None)
+        if not callable(fn):
+            return False
+        with self.kbc.connect_closing(self.db_path) as conn:
+            task = self.kb.get_task(conn, card_id) if callable(getattr(self.kb, "get_task", None)) else None
+            if task is None or getattr(task, "status", None) != "blocked":
+                return False
+            return bool(fn(conn, card_id))
+
 
 def _kanban_board(db: Optional[Path]) -> Optional[Board]:
     if db is None:
@@ -106,17 +127,31 @@ class Plugin:
         custom = ctx.get_config("settings_path", "") if hasattr(ctx, "get_config") else ""
         self.settings_path = Path(custom).expanduser() if custom else data / "settings.yaml"
         self._settings_cache: tuple[float, dict] = (-1.0, settings_mod.normalize({}))
+        # the one profile whose sessions may give approval verdicts.
+        self.orchestrator = (ctx.get_config("orchestrator_profile", "") if hasattr(ctx, "get_config") else "") or "default"
+        ledger = ctx.get_config("ledger_path", "") if hasattr(ctx, "get_config") else ""
         kdb = _kanban_db()
         self.desk = Desk(
             store=Store(data / "desk.db"), settings=self.settings, deliver=self.deliver,
             kanban_db=kdb, cron_jobs=_home() / "cron" / "jobs.json",
             state_db=_home() / "state.db", full_presence=self.viewers_fn is not None,
             board=_kanban_board(kdb),
+            # scripts that can read a message store drop reply_to_ask events here.
+            drop_dir=data / "drops",
+            ledger=Path(ledger).expanduser() if ledger else _approvals.LEDGER,
+            boss_names=self._boss_names(ctx),
         )
         self._pump_lock = threading.Lock()
         self._last_pump = 0.0
         self._probed = False
         self._inbound: deque = deque(maxlen=1000)  # filled by the gateway hook, drained by the pump
+
+    @staticmethod
+    def _boss_names(ctx) -> tuple:
+        """Setting ``boss_names``: what block reasons call the boss. Empty = list every card blocked on a person."""
+        raw = ctx.get_config("boss_names", []) if hasattr(ctx, "get_config") else []
+        raw = raw.split(",") if isinstance(raw, str) else raw
+        return tuple(str(n).strip() for n in raw if str(n).strip()) if isinstance(raw, (list, tuple)) else ()
 
     # -- settings: reread when the file changes; a broken file keeps the last good one
     def settings(self) -> dict:
@@ -196,7 +231,7 @@ class Plugin:
             return True
         try:
             # A method on the real ctx: call it. The bound method itself is always truthy, which
-            # once made every desktop turn look like a cron run (A677).
+            # once made every desktop turn look like a cron run.
             cron = getattr(self.ctx, "current_cron_execution", None)
             if (cron() if callable(cron) else cron) is not None:
                 return True
@@ -275,6 +310,10 @@ class Plugin:
 
     # -- tools
     def tool_escalate(self, args: dict, **kw: Any) -> str:
+        if str(args.get("kind") or "") == "approval_ask":
+            res = self.desk.file_ask(_approvals.owner_fields(args), from_profile=_profile())
+            self.kick(force=True)
+            return json.dumps(res)
         cat = str(args.get("category") or "other")
         if cat not in CATEGORIES:
             cat = "other"
@@ -306,7 +345,53 @@ class Plugin:
             return json.dumps({"ok": False, "error": "event_id must be the escalation number"})
         res = self.desk.triage(eid, str(args.get("decision") or ""), str(args.get("note") or ""),
                                urgent=bool(args.get("urgent")), in_live_session=in_live,
-                               viewers_now=self._viewers() if in_live else None)
+                               viewers_now=self._viewers() if in_live else None,
+                               quote=str(args.get("quote") or ""))
+        return json.dumps(res)
+
+    def tool_verdict(self, args: dict, **kw: Any) -> str:
+        args = _approvals.owner_fields(args)
+        by = _profile()
+        if by != self.orchestrator:
+            return json.dumps({"ok": False, "error": (
+                f"Only the orchestrator ({self.orchestrator}) gives verdicts; a specialist never approves "
+                "itself. File an ask with front_desk_escalate(kind='approval_ask') instead.")})
+        try:
+            child = getattr(self.ps, "in_delegated_child", None)
+            if callable(child) and child():
+                return json.dumps({"ok": False, "error": "A delegated sub-agent cannot give verdicts."})
+        except Exception:
+            pass
+        # A kanban worker never gives a verdict, on any ask, and neither does a
+        # session started from a worker's terminal (the dispatcher strips TASK from its children, so
+        # any HERMES_KANBAN_* variable or a live worker pid among our ancestors counts). Fail closed.
+        why = _workerguard.is_worker(getattr(self.desk, "kanban_db", None))
+        if why:
+            return json.dumps({"ok": False, "error": (
+                f"A kanban worker cannot give verdicts ({why}). Park the card on the ASK id; the "
+                "orchestrator decides from its own session.")})
+        res = self.desk.verdict(
+            str(args.get("ask_id") or ""), str(args.get("verdict") or ""), by=by,
+            gate_rule=str(args.get("gate_rule") or ""), note=str(args.get("note") or ""),
+            evidence=args.get("evidence"), owner_item=args.get("owner_item"), until=str(args.get("until") or ""),
+            quote=str(args.get("quote") or ""), owner_decision=str(args.get("owner_decision") or ""),
+            # self-approval of a worker's ask only from a session that is not itself a kanban worker
+            self_ok=True)
+        self.kick(force=True)
+        return json.dumps(res)
+
+    def tool_support(self, args: dict, **kw: Any) -> str:
+        action = str(args.get("action") or "list")
+        if action == "open":
+            res = self.desk.support_open(str(args.get("ref") or ""), str(args.get("tier") or ""),
+                                         str(args.get("title") or ""))
+            self.kick(force=True)
+        elif action in ("ack", "resolve"):
+            res = self.desk.support_mark(str(args.get("ref") or ""), action, str(args.get("note") or ""))
+        else:
+            res = {"ok": True, "open": [{k: t[k] for k in ("ref", "tier", "title", "ack_due", "acked_at",
+                                                          "resolve_due", "ack_breached_at", "resolve_breached_at")}
+                                        for t in self.desk.support_list()]}
         return json.dumps(res)
 
     def tool_status(self, args: dict, **kw: Any) -> str:
@@ -376,15 +461,64 @@ ESCALATE_SCHEMA = {
     "name": "front_desk_escalate",
     "description": ("Hand an escalation to the front desk instead of messaging the user yourself. "
                     "The orchestrator triages it and the user's notification settings decide whether, "
-                    "when and where they hear about it."),
+                    "when and where they hear about it. kind='approval_ask' is the one way to ask the "
+                    "orchestrator for a yes before you send, spend, spin (deploy/config) or scrub (delete/change "
+                    "data): give class, target, title and evidence; the verdict is logged and comes back on your "
+                    "card. Do not act on an ask without its verdict."),
     "parameters": {"type": "object", "properties": {
+        "kind": {"type": "string", "enum": ["escalation", "approval_ask"],
+                 "description": "Default 'escalation'. 'approval_ask' asks the orchestrator for a verdict."},
+        "class": {"type": "string", "enum": ["send", "spend", "spin", "scrub", "rules"],
+                  "description": "approval_ask only: the class of the action."},
+        "target": {"type": "string", "description": "approval_ask only: who or what it touches (screen names)."},
+        "preview": {"type": "string", "description": ("approval_ask only: the exact text or command. Kept "
+                                                      "only as a sha256, never stored. No secrets.")},
+        "evidence": {"type": "array", "items": {"type": "string"},
+                     "description": "approval_ask only: proof pointers (card comment, file path, test id)."},
+        "card": {"type": "string", "description": "approval_ask only: your card id, so the verdict lands there."},
+        "owner_item": {"type": "integer", "description": ("approval_ask only: which owner-only "
+                                                          "item it is, if it is on his list.")},
         "category": {"type": "string", "enum": list(CATEGORIES)},
         "title": {"type": "string", "description": "One plain line: what happened and what is needed."},
         "detail": {"type": "string"},
         "ref": {"type": "string", "description": "Card id, job id or thread id, if any."},
         "person": {"type": "string", "description": "A person this is from or about, if any."},
         "key": {"type": "string", "description": "Optional dedupe key; the same key never alerts twice."},
-    }, "required": ["category", "title"]},
+    }, "required": ["title"]},
+}
+VERDICT_SCHEMA = {
+    "name": "front_desk_verdict",
+    "description": ("The orchestrator's one verdict on an approval ask (ASK-...), inside your approval rules. "
+                    "'approve' or 'refuse' with the rule it rests on; 'forward' for the boss's list (give "
+                    "owner_item); 'owner_answer' once he has answered a forward, with his exact words. Every "
+                    "verdict is a row in ~/.hermes/axiom/approvals.jsonl and a comment on the asker's card. "
+                    "Never approve your own ask."),
+    "parameters": {"type": "object", "properties": {
+        "ask_id": {"type": "string"},
+        "verdict": {"type": "string", "enum": ["approve", "refuse", "forward", "owner_answer"]},
+        "gate_rule": {"type": "string", "description": "The rule it rests on, e.g. 'warm replies are pre-approved'."},
+        "owner_item": {"type": "integer", "description": "forward: the owner-only item number."},
+        "note": {"type": "string"},
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "until": {"type": "string", "description": "approve: how long the yes holds. Default 'one execution'."},
+        "quote": {"type": "string", "description": "owner_answer: the boss's own words, exactly."},
+        "owner_decision": {"type": "string", "enum": ["approve", "refuse"],
+                           "description": "owner_answer: what his words decide."},
+    }, "required": ["ask_id", "verdict"]},
+}
+SUPPORT_SCHEMA = {
+    "name": "front_desk_support",
+    "description": ("Support promise timers: 15-minute acknowledgement 24/7; 4 business hours (Mon-Sat 9-6) to "
+                    "resolve an agent-resolvable ticket; end of next business day for owner-list tickets (those "
+                    "also go to the boss now as T2). A missed promise is escalated to the orchestrator. Records "
+                    "times only; sends nothing to anyone."),
+    "parameters": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["open", "ack", "resolve", "list"]},
+        "ref": {"type": "string", "description": "Ticket id (card id or form id)."},
+        "tier": {"type": "string", "enum": ["agent", "owner"], "description": "open only."},
+        "title": {"type": "string", "description": "open only: one plain line, no message body."},
+        "note": {"type": "string"},
+    }, "required": ["action"]},
 }
 TRIAGE_SCHEMA = {
     "name": "front_desk_triage",
@@ -396,6 +530,9 @@ TRIAGE_SCHEMA = {
         "decision": {"type": "string", "enum": ["handled", "tell_boss"]},
         "note": {"type": "string", "description": "One line for the log, and for the user if they are told."},
         "urgent": {"type": "boolean", "description": "Tell them now even if the category is digest-level."},
+        "quote": {"type": "string", "description": (
+            "T2 items only: the boss's own words that answer it, quoted exactly. "
+            "A T2 item cannot be marked 'handled' without this.")},
     }, "required": ["event_id", "decision"]},
 }
 STATUS_SCHEMA = {
@@ -413,6 +550,19 @@ def _cli_setup(parser):
     e.add_argument("--detail", default="")
     e.add_argument("--ref", default="")
     e.add_argument("--key", default="")
+    a = sub.add_parser("ask", help="File an approval ask from a script.")
+    a.add_argument("--class", dest="ask_class", required=True, choices=["send", "spend", "spin", "scrub", "rules"])
+    a.add_argument("--target", required=True)
+    a.add_argument("--title", required=True)
+    a.add_argument("--card", default="")
+    a.add_argument("--evidence", action="append", default=[])
+    a.add_argument("--owner-item", type=int, default=None)
+    t = sub.add_parser("support", help="Support promise timers: open/ack/resolve/list a ticket.")
+    t.add_argument("action", choices=["open", "ack", "resolve", "list"])
+    t.add_argument("--ref", default="")
+    t.add_argument("--tier", default="agent", choices=["agent", "owner"])
+    t.add_argument("--title", default="")
+    t.add_argument("--note", default="")
     sub.add_parser("status", help="Show counts and presence.")
     sub.add_parser("settings", help="Show the settings in plain English.")
     sub.add_parser("brief", help="Preview the morning brief now (sends nothing).")
@@ -430,6 +580,13 @@ def _cli_handler(args):
     if args.front_desk_cmd == "escalate":
         print(p.tool_escalate({"category": args.category, "title": args.title, "detail": args.detail,
                                "ref": args.ref, "key": args.key}))
+    elif args.front_desk_cmd == "ask":
+        print(p.tool_escalate({"kind": "approval_ask", "class": args.ask_class, "target": args.target,
+                               "title": args.title, "card": args.card, "evidence": args.evidence,
+                               "owner_item": args.owner_item}))
+    elif args.front_desk_cmd == "support":
+        print(p.tool_support({"action": args.action, "ref": args.ref, "tier": args.tier, "title": args.title,
+                              "note": args.note}))
     elif args.front_desk_cmd == "status":
         print(p.tool_status({}))
     elif args.front_desk_cmd == "brief":
@@ -453,6 +610,8 @@ def register(ctx: Any) -> None:
     ctx.register_tool(name="front_desk_escalate", toolset="front_desk", schema=ESCALATE_SCHEMA, handler=p.tool_escalate)
     ctx.register_tool(name="front_desk_triage", toolset="front_desk", schema=TRIAGE_SCHEMA, handler=p.tool_triage)
     ctx.register_tool(name="front_desk_status", toolset="front_desk", schema=STATUS_SCHEMA, handler=p.tool_status)
+    ctx.register_tool(name="front_desk_verdict", toolset="front_desk", schema=VERDICT_SCHEMA, handler=p.tool_verdict)
+    ctx.register_tool(name="front_desk_support", toolset="front_desk", schema=SUPPORT_SCHEMA, handler=p.tool_support)
     ctx.register_command("notify", p.cmd_notify, description="Notification settings in plain words",
                          args_hint="<what to change>")
     if hasattr(ctx, "register_cli_command"):

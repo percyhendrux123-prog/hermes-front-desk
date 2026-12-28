@@ -47,9 +47,9 @@ class RhythmCase(DeskCase):
         board_db(self.board, [])
         self.desk.kanban_db = self.board
 
-    def block(self, task_id, title, hours_ago, kind="needs_input", by="worker-profile"):
+    def block(self, task_id, title, hours_ago, kind="needs_input", by="worker-profile", reason="pick one"):
         board_db(self.board, [(task_id, title, "blocked", by,
-                               [("blocked", {"kind": kind, "reason": "pick one"}, self.clock() - hours_ago * HOUR)])])
+                               [("blocked", {"kind": kind, "reason": reason}, self.clock() - hours_ago * HOUR)])])
 
     def settings(self, **over):
         self.cfg = base_settings(**over)
@@ -74,7 +74,7 @@ class MorningBrief(RhythmCase):
         self.assertEqual(self.desk.pump()["brief"], 1)
         brief = self.sent.to(DESK_KEY)[-1]
         self.assertIn("Morning brief", brief)
-        waiting = brief.split("Waiting on you (2):\n")[1].split("\nFor you")[0].split("\nAlerts")[0]
+        waiting = brief.split("Waiting on you (2):\n")[1].split("\nParked")[0].split("\nFor you")[0].split("\nAlerts")[0]
         self.assertEqual(len(waiting.splitlines()), 2)
         self.assertIn("A101 · Pick a launch date (blocked", waiting)
         self.assertNotIn("A101 · A101", waiting)

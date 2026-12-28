@@ -27,6 +27,9 @@ class Event:
     person: str = ""        # a named person this is from/about, if matched
     level: str = ""         # a watch's own level; empty = the category's level
     since: float = 0.0      # a reply watch: when the message it reports arrived
+    origin: str = ""        # reply_to_ask: the session that asked, told too
+    rows: tuple = ()        # reply_to_ask: message rows this reply covers, for card dedupe
+    match_text: str = ""    # extra text used only for matching (e.g. a card body); never stored
 
 
 def match_person(text: str, settings: dict) -> str:

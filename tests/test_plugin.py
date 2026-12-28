@@ -71,6 +71,7 @@ def load_plugin(ctx, *, with_viewers_module=False, session_key="agent:main:local
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    mod._approvals.LEDGER = home / "axiom" / "approvals.jsonl"  # never the real one
     mod.register(ctx)
     return mod, mod._PLUGIN, ps, home
 
@@ -123,7 +124,7 @@ class Wiring(unittest.TestCase):
         self.assertIn(f"#{out['id']}", res["context"])
 
     def test_a_desktop_turn_records_the_live_session_and_viewers(self):
-        # A677: the real ctx has current_cron_execution() as a method; its bound method is always
+        # the real ctx has current_cron_execution() as a method; its bound method is always
         # truthy, so reading it without calling it made every desktop turn look like a cron run.
         ctx = FakeCtx(viewers=[{"idle_seconds": 1}])
         _, p, _, _ = load_plugin(ctx)

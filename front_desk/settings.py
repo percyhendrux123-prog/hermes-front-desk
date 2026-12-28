@@ -28,6 +28,7 @@ CATEGORIES = (
     "cron_error",
     "inbound_person",
     "responsibility",
+    "reply_to_ask",
     "other",
 )
 
@@ -48,6 +49,7 @@ CATEGORY_LABELS = {
     "cron_error": "scheduled job errors",
     "inbound_person": "messages from people you named",
     "responsibility": "your standing watches",
+    "reply_to_ask": "a reply to a question we asked someone",
     "other": "anything else",
 }
 
@@ -70,6 +72,9 @@ DEFAULTS: dict[str, Any] = {
         "cron_error": "digest",
         "inbound_person": "digest",
         "responsibility": "interrupt",
+        # someone answered a question we are waiting on. The asker and the boss hear at
+        # once (no triage wait), so nobody has to go and look. Quiet hours still apply.
+        "reply_to_ask": "interrupt",
         "other": "digest",
     },
     "always_interrupt": {"categories": ["money"], "people": []},
