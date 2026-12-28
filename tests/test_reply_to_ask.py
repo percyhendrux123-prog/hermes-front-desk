@@ -42,6 +42,7 @@ class ReplyToAsk(DeskCase):
         self.desk = Desk(store=Store(self.tmp / "desk.db"), settings=lambda: self.cfg, deliver=self.sent,
                          state_db=self.state_db, clock=self.clock, drop_dir=self.drops, kanban_db=self.kdb)
         self.desk.poll()  # first poll only takes the board's high-water mark
+        self.desk._remember_key(ASKER, self.clock() - 60)  # one of the boss's own chats
 
     def test_present_boss_is_told_in_session_on_the_first_pass_without_triage(self):
         self.at_desk()

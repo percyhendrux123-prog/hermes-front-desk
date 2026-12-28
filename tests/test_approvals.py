@@ -35,10 +35,11 @@ class FakeBoard(Board):
 class AskCase(DeskCase):
     def setUp(self):
         super().setUp()
-        self.ledger = self.tmp / "axiom" / "approvals.jsonl"
+        self.ledger = self.tmp / "ledger" / "approvals.jsonl"
         self.board = FakeBoard()
         self.desk = Desk(store=Store(self.tmp / "desk.db"), settings=lambda: self.cfg, deliver=self.sent,
                          state_db=self.state_db, clock=self.clock, board=self.board, ledger=self.ledger)
+        self.desk.heard = lambda quote, since: True
 
     def ask(self, frm="helper", **over):
         args = {"class": "send", "target": "@warmlead", "title": "Reply to a warm DM with the price link",
@@ -46,6 +47,7 @@ class AskCase(DeskCase):
         args.update(over)
         res = self.desk.file_ask(args, from_profile=frm)
         self.assertTrue(res["ok"], res)
+        self.desk._ask_text(res["ask_id"])  # the approver's turn shows what the ask covers
         return res["ask_id"]
 
     def rows(self):

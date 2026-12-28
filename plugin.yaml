@@ -25,6 +25,7 @@ provides_hooks:
   - kanban_task_completed
   - on_kanban_dispatch_tick
   - pre_gateway_dispatch
+  - on_steer_drained
 provides_tools:
   - front_desk_escalate
   - front_desk_triage
@@ -46,7 +47,7 @@ config_schema:
     type: string
     default: ""
     label: Approvals ledger
-    description: "Append-only verdict ledger shared by every profile. Empty = ~/.hermes/axiom/approvals.jsonl."
+    description: "Append-only verdict ledger shared by every profile. Empty = an approvals.jsonl already in a folder under ~/.hermes, else ~/.hermes/approvals/approvals.jsonl."
   verdict_sessions:
     type: string
     default: "app"

@@ -18,7 +18,7 @@ from .front_desk import approvals as _approvals, notify_cmd, settings as setting
 from .front_desk import proof as _proof
 from .front_desk import workerguard as _workerguard
 from .front_desk.desk import LOCAL_SURFACES, Board, Desk
-from .front_desk.policy import Event, classify, match_person
+from .front_desk.policy import Event, classify, match_person, phone_target
 from .front_desk.presence import MARKER, detect_viewers_fn
 from .front_desk.settings import CATEGORIES
 from .front_desk.store import Store
@@ -143,6 +143,8 @@ class Plugin:
             boss_names=self._boss_names(ctx),
         )
         self.tickets = _proof.Tickets(*self._proof_settings(ctx))
+        self.words = _proof.Words()
+        self.desk.heard = lambda quote, since: self.words.heard(quote, since, time.time())
         self._pump_lock = threading.Lock()
         self._last_pump = 0.0
         self._probed = False
@@ -158,7 +160,9 @@ class Plugin:
 
     def _person_typed(self, key: str, surface: str, message: str, viewers: Optional[list]) -> None:
         """A person's own message in a local session makes the verdict ticket for that session."""
-        if surface not in LOCAL_SURFACES or not message.strip() or message.lstrip().startswith(MARKER):
+        phone = (phone_target(self.settings()) or {}).get("session_key")
+        own_phone = surface not in LOCAL_SURFACES and bool(phone) and key == phone
+        if not (surface in LOCAL_SURFACES or own_phone) or not message.strip() or message.lstrip().startswith(MARKER):
             return
         try:
             fork = getattr(self.ctx, "fork_origin", None)
@@ -170,7 +174,9 @@ class Plugin:
             return
         if _workerguard.kanban_env():
             return
-        self.tickets.person_typed(key, time.time(), viewers=viewers, source=source)
+        now = time.time()
+        if self.tickets.person_typed(key, now, viewers=viewers, source=source, phone=own_phone):
+            self.words.add(message, now)
 
     @staticmethod
     def _boss_names(ctx) -> tuple:
@@ -309,6 +315,16 @@ class Plugin:
             log.warning("front-desk: pre_llm_call failed open", exc_info=True)
             return None
 
+    def on_steer(self, **kw: Any) -> None:
+        """Words he added while a turn was running count as typed, like any other message of his."""
+        try:
+            key, surface = self._session()
+            surface = surface or str(kw.get("platform") or "")
+            if key and not self._automated(surface):
+                self._person_typed(key, surface, str(kw.get("text") or ""), self._viewers())
+        except Exception:
+            log.warning("front-desk: steer observer failed", exc_info=True)
+
     def on_kanban_event(self, **kw: Any) -> None:
         self.kick(force=True)
 
@@ -402,7 +418,7 @@ class Plugin:
         # Not looking like a worker proves nothing. The session has to hold a ticket that only a
         # person typing in it can make (proof.py).
         key, now = self._session()[0], time.time()
-        why = self.tickets.refusal(key, now)
+        why = "this is a scheduled or automatic run" if self._automated(self._session()[1]) else self.tickets.refusal(key, now)
         if why:
             return json.dumps({"ok": False, "error": (
                 f"No verdict: {why}. Verdicts are given from the owner's own chat, within "
@@ -528,7 +544,7 @@ VERDICT_SCHEMA = {
     "description": ("The orchestrator's one verdict on an approval ask (ASK-...), inside your approval rules. "
                     "'approve' or 'refuse' with the rule it rests on; 'forward' for the boss's list (give "
                     "owner_item); 'owner_answer' once he has answered a forward, with his exact words. Every "
-                    "verdict is a row in ~/.hermes/axiom/approvals.jsonl and a comment on the asker's card. "
+                    "verdict is a signed row in the approvals ledger and a comment on the asker's card. "
                     "Never approve your own ask."),
     "parameters": {"type": "object", "properties": {
         "ask_id": {"type": "string"},
@@ -644,6 +660,7 @@ def register(ctx: Any) -> None:
     ctx.register_hook("kanban_task_completed", p.on_kanban_event)
     ctx.register_hook("on_kanban_dispatch_tick", p.on_tick)
     ctx.register_hook("pre_gateway_dispatch", p.on_gateway_message)
+    ctx.register_hook("on_steer_drained", p.on_steer)
     ctx.register_tool(name="front_desk_escalate", toolset="front_desk", schema=ESCALATE_SCHEMA, handler=p.tool_escalate)
     ctx.register_tool(name="front_desk_triage", toolset="front_desk", schema=TRIAGE_SCHEMA, handler=p.tool_triage)
     ctx.register_tool(name="front_desk_status", toolset="front_desk", schema=STATUS_SCHEMA, handler=p.tool_status)

@@ -78,6 +78,8 @@ class DeskCase(unittest.TestCase):
         self.desk = Desk(store=Store(self.tmp / "desk.db"), settings=lambda: self.cfg, deliver=self.sent,
                          state_db=self.state_db, full_presence=self.full_presence, clock=self.clock)
 
+        self.desk.heard = lambda quote, since: True  # test_review.py covers which words count
+
     # presence helpers
     def make_state_db(self, user_input_at: float | None, source: str = "desktop", content: str = "hi"):
         con = sqlite3.connect(self.state_db)

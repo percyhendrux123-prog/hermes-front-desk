@@ -98,14 +98,14 @@ class SelfApproval(AskCase):
         self.clock.advance(24 * 3600 + 1)
         self.assertFalse(self.self_approve(aid))
 
-    def test_signed_verdictsr2_f4_asker_task_must_be_a_real_default_card(self):
+    def test_asker_task_must_be_a_real_default_card(self):
         for task in ("t_ffffff", "t_b0b0b1", "t_c0c0c1", "not-a-task"):
             aid = self.worker_ask(task)
             res = self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)
             self.assertFalse(res["ok"], task)
             self.assertIn("never approves its own ask", res["error"])
 
-    def test_signed_verdictsr2_f4_no_board_means_no_self_approval(self):
+    def test_no_board_means_no_self_approval(self):
         aid = self.worker_ask()
         self.desk.kanban_db = None
         res = self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)
@@ -133,13 +133,13 @@ class SelfApproval(AskCase):
         res = self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)
         self.assertFalse(res["ok"])
 
-    def test_signed_verdictsr3_m3_done_card_cannot_back_a_self_approval(self):
+    def test_done_card_cannot_back_a_self_approval(self):
         aid = self.worker_ask("t_d0d0d1")
         res = self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)
         self.assertFalse(res["ok"])
         self.assertIn("never approves its own ask", res["error"])
 
-    def test_signed_verdictsr3_m3_blocked_card_still_backs_a_self_approval(self):
+    def test_blocked_card_still_backs_a_self_approval(self):
         aid = self.worker_ask("t_e0e0e1")
         res = self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)
         self.assertTrue(res["ok"], res)
@@ -173,25 +173,25 @@ class WorkerGuard(unittest.TestCase):
     def wg(self):
         return _wg()
 
-    def test_signed_verdictsr3_h2_stripped_child_env_is_refused(self):
+    def test_stripped_child_env_is_refused(self):
         env = {"HERMES_KANBAN_DB": "/x/kanban.db", "HERMES_KANBAN_WORKSPACE": "/x/ws", "PATH": "/bin"}
         why = self.wg().is_worker(self.kdb, environ=env, chain=[9, 8])
         self.assertIn("kanban environment present", why)
 
-    def test_signed_verdictsr3_h2_worker_ancestor_is_refused(self):
+    def test_worker_ancestor_is_refused(self):
         for anc in ([9100, 5001, 1381], [9100, 5002, 1381]):
             why = self.wg().is_worker(self.kdb, environ={"PATH": "/bin"}, chain=anc)
             self.assertIn("started by kanban worker pid", why)
 
-    def test_signed_verdictsr3_h2_clean_orchestrator_session_passes(self):
+    def test_clean_orchestrator_session_passes(self):
         self.assertEqual(self.wg().is_worker(self.kdb, environ={"PATH": "/bin"}, chain=[9100, 4001, 1381]), "")
 
-    def test_signed_verdictsr3_h2_check_failure_fails_closed(self):
+    def test_check_failure_fails_closed(self):
         bad = self.tmp / "notadb"
         bad.write_text("garbage")
         self.assertIn("worker check failed", self.wg().is_worker(bad, environ={}, chain=[1]))
 
-    def test_signed_verdictsr3_h2_ancestors_walks_real_chain(self):
+    def test_ancestors_walks_real_chain(self):
         chain = self.wg().ancestors()
         self.assertEqual(chain[0], os.getpid())
         self.assertIn(os.getppid(), chain)
@@ -200,7 +200,7 @@ class WorkerGuard(unittest.TestCase):
 def _wg():
     import importlib.util, sys
     from pathlib import Path
-    name = "front_desk_workerguard_h106r3"
+    name = "front_desk_workerguard_test"
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(

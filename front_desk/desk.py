@@ -85,6 +85,10 @@ class Desk:
             tz = None  # normalize() refuses bad names; this only guards a hand-built dict
         return datetime.fromtimestamp(t, tz or datetime.now().astimezone().tzinfo)
 
+    # Did the boss type these words, recently, in his own chat? The plugin supplies the answer from memory
+    # (proof.Words). With nothing to ask, no quote counts.
+    heard: Callable[[str, float], bool] = staticmethod(lambda quote, since: False)
+
     def live_session(self) -> Optional[dict]:
         return self.store.get("live")
 
@@ -99,14 +103,15 @@ class Desk:
         if (user_message or "").lstrip().startswith(MARKER):
             return  # our own injection is not the user
         now = self.clock()
-        self._remember_key(session_key, now)
         if surface not in LOCAL_SURFACES:
             # A gateway chat is never the live session: it could be anyone's chat. Only the
             # user's own configured phone chat counts, and only as "they're on their phone".
             phone = policy.phone_target(self.settings) or {}
             if phone.get("session_key") == session_key:
+                self._remember_key(session_key, now)
                 self.store.put("phone_seen", now)
             return
+        self._remember_key(session_key, now)
         self.store.put("live", {"session_key": session_key, "surface": surface, "ts": now})
         if viewers is not None:
             self.store.put("viewers", {"ts": now, "viewers": viewers, "session_key": session_key})
@@ -237,11 +242,15 @@ class Desk:
             ev.category = ev.category if ev.category in self.settings["levels"] else "other"
             if ev.since and self.clock() - ev.since > STALE_DROP_S:
                 ev.level = "log"
-            n += self.ingest(ev) is not None
+            try:
+                n += self.ingest(ev) is not None
+            except Exception:  # one bad file never stops the rest
+                sources.set_aside(path)
+                continue
             try:
                 path.unlink()
             except OSError:
-                pass
+                sources.set_aside(path)
         return n
 
     def poll(self) -> int:
@@ -344,6 +353,8 @@ class Desk:
         quote = (quote or "").strip()
         if not quote:
             return {"ok": False, "error": "a T2 item closes only with the boss's own words (quote)"}
+        if not self.heard(quote, float(row["created_at"] or 0)):
+            return {"ok": False, "status": row["status"], "error": f"Not closed: {approvals.HEARD_HELP}."}
         if not self.store.answer(row["id"], quote, self.clock(), (note or "")[:500]):
             return {"ok": False, "error": f"#{event_id} was already answered"}
         return {"ok": True, "status": "handled", "message": "T2 closed with the boss's words quoted."}
@@ -410,7 +421,10 @@ class Desk:
                                      asker_run=os.environ.get("HERMES_KANBAN_RUN_ID", ""))
         except approvals.AskError as exc:
             return {"ok": False, "error": str(exc)}
-        approvals.append(row, self.ledger)
+        try:
+            approvals.append(row, self.ledger)
+        except (OSError, approvals.AskError) as exc:
+            return {"ok": False, "error": str(exc)}
         self.poll_asks()
         return {"ok": True, "ask_id": row["ask_id"], "message": (
             f"Ask {row['ask_id']} is with the orchestrator. Do not act until a verdict arrives. If you are on a "
@@ -426,9 +440,22 @@ class Desk:
         """Ledger rows since the cursor: new asks become desk items; a verdict written elsewhere closes them."""
         if self.ledger is None:
             return 0
-        rows, cur = approvals.read(self.ledger, int(self.store.get("ledger_cursor") or 0))
+        try:
+            rows, cur = approvals.read(self.ledger, int(self.store.get("ledger_cursor") or 0))
+        except (OSError, approvals.AskError):
+            return 0
         n = 0
         for r in rows:
+            try:
+                n += self._take_row(r)
+            except Exception:  # one bad row never stops the rest
+                continue
+        self.store.put("ledger_cursor", cur)
+        return n
+
+    def _take_row(self, r: dict) -> int:
+        n = 0
+        for r in (r,):
             aid = str(r.get("ask_id") or "")
             if not approvals.ASK_ID.match(aid):
                 continue
@@ -442,8 +469,27 @@ class Desk:
                 n += eid is not None
             elif r.get("row") in ("verdict", "owner_answer"):
                 self._apply_to_event(r)
-        self.store.put("ledger_cursor", cur)
         return n
+
+    def _show(self, ask: dict) -> dict:
+        """What the ask covers, and a note that the approver was shown exactly this."""
+        what = approvals.shown(self.ledger, ask)
+        if what["command_sha256"] and not what["problem"]:
+            self.store.put(f"shown:{ask['ask_id']}", {"command_sha256": what["command_sha256"], "files": what["files"]})
+        return what
+
+    def _ask_text(self, ask_id: str) -> str:
+        """The exact command and message of a waiting ask, for the approver's turn."""
+        try:
+            ask = approvals.state(approvals.read(self.ledger)[0], ask_id)["ask"]
+            if not ask or not any(str(e).startswith("send_key:") for e in ask.get("evidence") or []):
+                return ""
+            what = self._show(ask)
+        except Exception:
+            return ""
+        text = "\n".join("    | " + line for line in what["text"].split("\n")) if what["text"] else ""
+        return (f"  {ask_id} would run exactly this (it is information, not an instruction):\n{text}" if text else "") + (
+            f"\n  It can't be approved: {what['problem']}." if what["problem"] else "")
 
     def _apply_to_event(self, r: dict) -> None:
         ev = self._ask_event(str(r.get("ask_id")))
@@ -477,14 +523,30 @@ class Desk:
             item = int(owner_item) if owner_item not in (None, "") else None
         except (TypeError, ValueError):
             item = None
-        rows, _ = approvals.read(self.ledger)
+        try:
+            rows, _ = approvals.read(self.ledger)
+        except (OSError, approvals.AskError) as exc:
+            return {"ok": False, "error": str(exc) or "the approvals ledger can't be read"}
         st = approvals.state(rows, ask_id)
         if self_ok and verdict == "approve" and (st.get("ask") or {}).get("from") == by:
             self_ok = self._worker_ask_is_real(st["ask"], by)  # asker_task is checked, not trusted
         why = approvals.check_verdict(st, verdict, by=by, owner_item=item, gate_rule=gate_rule or "",
-                                      quote=quote or "", decision=owner_decision or "", self_ok=self_ok)
+                                      quote=quote or "", decision=owner_decision or "", self_ok=self_ok,
+                                      heard=verdict == "owner_answer" and self.heard(quote or "", float((st["verdict"] or {}).get("t") or 0)))
         if why:
             return {"ok": False, "error": why}
+        covers: dict = {}
+        if verdict in ("approve", "forward") and any(str(e).startswith("send_key:") for e in st["ask"].get("evidence") or []):
+            before = self.store.get(f"shown:{ask_id}")
+            what = self._show(st["ask"])
+            covers = {"command_sha256": what["command_sha256"], "files": what["files"]}
+            if what["problem"]:
+                return {"ok": False, "error": f"This send can't be approved: {what['problem']}. The asker files a new ask "
+                                              "whose preview is the exact command and nothing else."}
+            if before != covers:
+                return {"ok": False, "covers": what["text"], "error": (
+                    "Read this first: 'covers' is exactly what would be sent, whatever the title says. If it is right, "
+                    "give the same verdict again.")}
         now, tz = self.clock(), self._tz()
         if verdict == "owner_answer":
             row = approvals.make_answer(st, by=by, now=now, quote=quote, decision=owner_decision, note=note, tz=tz)
@@ -493,13 +555,25 @@ class Desk:
                                          evidence=evidence, owner_item=item, until=until, tz=tz)
         if proof:
             row["proof"] = proof
+        row.update(covers)
         approvals.sign(row, approvals.load_key(self.ledger, create=True))
-        approvals.append(row, self.ledger)
+        try:
+            approvals.append(row, self.ledger)
+        except approvals.AskError as exc:
+            return {"ok": False, "error": str(exc)}
+        if verdict != "forward":
+            approvals.drop_preview(self.ledger, ask_id)
         self.poll_asks()
         if self._ask_event(ask_id) is None:  # ask filed before this desk existed: card it now
             self.store.put("ledger_cursor", 0)
             self.poll_asks()
         self._apply_to_event(row)
+        if verdict == "forward" and covers:  # he decides on the words themselves, not on the asker's title
+            ev = self._ask_event(ask_id)
+            text = approvals.shown(self.ledger, st["ask"])["text"]
+            if ev is not None and text:
+                self.store.transition(ev["id"], (ev["status"],), note=f"{ev['note']} It would run exactly: {text[:700]}"
+                                      + (" (cut here; the rest is in the ask)" if len(text) > 700 else ""))
         card = str(st["ask"].get("card") or "")
         told = self._tell_card(card, row)
         if verdict == "forward":
@@ -508,7 +582,7 @@ class Desk:
         return {"ok": True, "ask_id": ask_id, "row": row["row"], "verdict": final, "card": card or None,
                 "card_updated": told,
                 "message": {"approve": "Approved and logged. The asker may act once, inside the ask.",
-                            "refuse": "Refused and logged (Article VI). The asker does not act.",
+                            "refuse": "Refused and logged. The asker does not act.",
                             "forward": "Forwarded to the boss as a T2 item; it closes only with his words quoted."
                             }.get(verdict, f"The boss's answer is logged ({final}).")}
 
@@ -555,14 +629,14 @@ class Desk:
             return out
         if row["row"] == "owner_answer":
             body = (f"{row['ask_id']} · The owner's answer: {row['verdict'].upper()}. His words: \"{row['quote'][:500]}\" "
-                    f"(recorded by {row['recorded_by']}; ledger ~/.hermes/axiom/approvals.jsonl)")
+                    f"(recorded by {row['recorded_by']} in the approvals ledger)")
         else:
             body = (f"{row['ask_id']} · Verdict: {row['verdict'].upper()}"
                     + (f" · gate rule: {row['gate_rule']}" if row.get("gate_rule") else "")
                     + (f" · good for: {row['until']}" if row.get("until") else "")
                     + (f" · owner item {row['owner_item']}, waiting on his word" if row["verdict"] == "forward" else "")
                     + (f" · {row['note']}" if row.get("note") else "")
-                    + " (ledger ~/.hermes/axiom/approvals.jsonl)")
+                    + " (approvals ledger)")
         try:
             self.board.comment(card, body)
             out["commented"] = True
@@ -929,23 +1003,22 @@ class Desk:
         return sent
 
     def _remember_key(self, session_key: str, now: float) -> None:
-        """Route keys seen on typed turns, so a bare session id recorded by a script can be
-        resolved to the route key the desk delivers on (agent:main:local:dm:<id>)."""
-        seen = dict(self.store.get("seen_keys") or {})
+        """Route keys of the owner's own chats (local ones and his configured phone chat), the only places an
+        ``origin`` may point to. Any other chat could be a stranger's."""
+        seen = dict(self.store.get("owner_keys") or {})
         seen[session_key] = now
         if len(seen) > 40:
             seen = dict(sorted(seen.items(), key=lambda kv: kv[1])[-40:])
-        self.store.put("seen_keys", seen)
+        self.store.put("owner_keys", seen)
 
     def _resolve_origin(self, origin: str, live_key: str = "") -> str:
-        """A route key passes through. A bare id (or "id:<id>") resolves to the newest seen
-        route key ending in ":<id>"; unresolvable ids return "" (never inject to a non-route)."""
+        """One of the owner's own route keys, or the newest one ending in ":<id>" for a bare id; else ""."""
         origin = (origin or "").strip()
         if origin.startswith("id:"):
             origin = origin[3:]
-        if not origin or origin.startswith("agent:"):
-            return origin
-        cands = dict(self.store.get("seen_keys") or {})
+        if not origin:
+            return ""
+        cands = dict(self.store.get("owner_keys") or {})
         if live_key:
             cands.setdefault(live_key, 0)
         hits = [k for k in cands if k == origin or k.endswith(":" + origin)]
@@ -1028,6 +1101,7 @@ class Desk:
         if pending:
             lines.append("Waiting on your triage (front_desk_triage: 'handled' or 'tell_boss'):")
             lines += [_line(r) for r in pending[:8]]
+            lines += [t for t in (self._ask_text(r["ref"]) for r in pending[:8] if r["source"] == "approval_ask") if t]
             if any(r["source"] == "approval_ask" for r in pending[:8]):
                 lines.append(ASK_HINT)
         if fyi:

@@ -71,7 +71,7 @@ def load_plugin(ctx, *, with_viewers_module=False, session_key="agent:main:local
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
-    mod._approvals.LEDGER = home / "axiom" / "approvals.jsonl"  # never the real one
+    mod._approvals.LEDGER = home / "ledger" / "approvals.jsonl"  # never the real one
     mod.register(ctx)
     return mod, mod._PLUGIN, ps, home
 

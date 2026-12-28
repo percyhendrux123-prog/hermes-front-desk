@@ -17,11 +17,21 @@ import json
 import os
 import re
 import secrets
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-LEDGER = Path("~/.hermes/axiom/approvals.jsonl").expanduser()
+
+
+def default_ledger(home: Optional[Path] = None) -> Path:
+    """One ledger for every profile: an existing ``<hermes root>/<folder>/approvals.jsonl``, else a new one."""
+    home = home or Path("~/.hermes").expanduser()
+    found = sorted(home.glob("*/approvals.jsonl"))
+    return found[0] if found else home / "approvals" / "approvals.jsonl"
+
+
+LEDGER = default_ledger()
 KEY_NAME = "approvals.key"        # signing key next to the ledger; verdict rows are HMAC-signed
 CLASSES = ("send", "spend", "spin", "scrub", "rules")
 VERDICTS = ("approve", "refuse", "forward")
@@ -31,6 +41,14 @@ ASK_ID = re.compile(r"^ASK-[0-9a-f]{8}$")
 SELF_ASK_S = 24 * 3600           # an ask the orchestrator's own worker filed can be approved for a day
 VERDICT_SLA_S = 15 * 60          # a verdict within 15 minutes
 CLIP = 200
+LOCK_S = 5.0                     # a stuck writer never hangs the desk
+MAX_LEDGER = 64 * 1024 * 1024
+MAX_PREVIEW = 4000               # the approver has to be able to read all of it
+_FILE = re.compile(r"""(?:\$\(cat\s+|(?:--file|--upload|--attachment|--attach|--body-file|-f|-a)[ =]|(?<=[\s=])@)["']?(/[A-Za-z0-9_./-]{1,1024})""")
+
+
+HEARD_HELP = ("those words aren't in a message the boss typed here. Quote him exactly, from his own chat with you; a short "
+              "answer like 'yes' counts only when he typed it after he was asked")
 
 
 class AskError(ValueError):
@@ -61,11 +79,23 @@ def append(row: dict, path: Path = LEDGER) -> dict:
     """Append one row. O_APPEND under an exclusive lock; the file is created 0600 and kept 0600."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    row = dict(row)
+    preview = row.pop("preview", None)
+    if row.get("row") == "ask" and preview:
+        write_preview(path, row["ask_id"], preview)
     line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        stop = time.monotonic() + LOCK_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > stop:
+                    raise AskError("the approvals ledger is busy; nothing was recorded") from None
+                time.sleep(0.05)
         try:
             os.write(fd, line.encode("utf-8"))
         finally:
@@ -73,6 +103,68 @@ def append(row: dict, path: Path = LEDGER) -> dict:
     finally:
         os.close(fd)
     return row
+
+
+def _preview_path(ledger: Path, ask_id: str) -> Path:
+    if not ASK_ID.match(str(ask_id)):
+        raise AskError("ask_id looks like ASK-1a2b3c4d")
+    return Path(ledger).parent / "asks" / f"{ask_id}.txt"
+
+
+def write_preview(ledger: Path, ask_id: str, text: str) -> None:
+    """What the approver will read, beside the ledger, 0600, until the ask is decided."""
+    path = _preview_path(ledger, ask_id)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def drop_preview(ledger: Path, ask_id: str) -> None:
+    try:
+        _preview_path(ledger, ask_id).unlink()
+    except (OSError, AskError):
+        pass
+
+
+def shown(ledger: Path, ask: dict) -> dict:
+    """What an ask really covers: {"text": for the approver to read, "command_sha256", "files", "problem"}.
+
+    The files a command reads its words from are shown and hashed too. Gatekeeper lets a send through only
+    when the command and those files are, byte for byte, the ones read here."""
+    out = {"text": "", "command_sha256": "", "files": {}, "problem": ""}
+    try:
+        with open(_preview_path(ledger, str(ask.get("ask_id"))), "rb") as f:
+            raw = f.read(4 * MAX_PREVIEW + 1)
+        command = raw.decode("utf-8")
+    except (OSError, ValueError):
+        out["problem"] = "the ask came without the exact command, so there is nothing to read"
+        return out
+    if hashlib.sha256(raw).hexdigest() != ask.get("preview_sha256"):
+        out["problem"] = "the command changed after the ask was filed"
+        return out
+    if len(command) > MAX_PREVIEW:
+        out["problem"] = f"the command is over {MAX_PREVIEW} characters; put the message in a file"
+    parts = [command]
+    for name in dict.fromkeys(_FILE.findall(command)):
+        try:
+            with open(name, "rb") as f:
+                data = f.read(4 * 1024 * 1024 + 1)
+        except OSError:
+            out["problem"] = f"it reads {name}, which can't be opened"
+            continue
+        out["files"][name] = hashlib.sha256(data).hexdigest()
+        try:
+            body = data.decode("utf-8")
+            readable = "\0" not in body
+        except ValueError:
+            body, readable = "", False
+        if readable and len(body) > MAX_PREVIEW:
+            out["problem"] = f"{name} is over {MAX_PREVIEW} characters"
+        parts.append(f"--- {name}:\n" + (body[:MAX_PREVIEW] if readable else f"(not text, {len(data)} bytes; open it before you decide)"))
+    out["text"] = "\n".join(parts)
+    out["command_sha256"] = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
+    return out
 
 
 def key_path(ledger: Path = LEDGER) -> Path:
@@ -139,6 +231,8 @@ def read(path: Path = LEDGER, offset: int = 0) -> tuple[list[dict], int]:
     with open(path, "rb") as f:
         f.seek(0, os.SEEK_END)
         size = f.tell()
+        if size - (offset if offset <= size else 0) > MAX_LEDGER:
+            raise AskError("the approvals ledger is too large to read; move the old one aside")
         if offset > size:  # file replaced or truncated (append-only should prevent this): start over
             offset = 0
         f.seek(offset)
@@ -196,14 +290,14 @@ def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: 
         "row": "ask", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": new_ask_id(),
         "from": _clip(from_profile, 60) or "unknown", "card": _clip(args.get("card") or args.get("ref"), 40),
         "class": cls, "target": target, "title": title,
-        "preview_sha256": hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else "",
+        "preview": preview, "preview_sha256": hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else "",
         "evidence": _evidence(args.get("evidence")), "owner_item": item,
         "asker_task": _clip(asker_task, 40), "asker_run": _clip(asker_run, 20),
     }
 
 
 def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int], gate_rule: str,
-                  quote: str = "", decision: str = "", self_ok: bool = False) -> Optional[str]:
+                  quote: str = "", decision: str = "", self_ok: bool = False, heard: bool = False) -> Optional[str]:
     """The hard lines. None = allowed; else the plain-English reason it is not."""
     ask = st.get("ask")
     if ask is None:
@@ -216,6 +310,8 @@ def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int],
             return "this ask already has the boss's answer"
         if not quote.strip():
             return "the boss's answer is recorded only with his own words quoted"
+        if not heard:
+            return HEARD_HELP
         if decision not in ("approve", "refuse"):
             return "owner_decision must be 'approve' or 'refuse' (what his words decide)"
         return None

@@ -7,6 +7,7 @@ that lane never loads this plugin. Read-only: the desk never writes to either fi
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -219,6 +220,16 @@ def blocked_on_boss(db_path: Path, names: tuple = ()) -> list[dict]:
     return blocked_split(db_path, names)[0]
 
 
+MAX_DROP = 64 * 1024
+
+
+def set_aside(path: Path) -> None:
+    try:
+        path.rename(path.with_suffix(".bad"))
+    except OSError:
+        pass
+
+
 def poll_drops(drop_dir: Optional[Path]) -> list[tuple[Path, Event]]:
     """Escalations a script dropped as JSON files (a reply to a question we asked arrived).
 
@@ -228,24 +239,22 @@ def poll_drops(drop_dir: Optional[Path]) -> list[tuple[Path, Event]]:
     if drop_dir is None or not Path(drop_dir).is_dir():
         return []
     out: list[tuple[Path, Event]] = []
-    for p in sorted(Path(drop_dir).glob("*.json")):
+    for p in sorted(Path(drop_dir).glob("*.json"))[:200]:
         try:
-            d = json.loads(p.read_text(encoding="utf-8"))
-            cat = str(d.get("category") or "reply_to_ask")
-            key, title = str(d["key"]), str(d["title"])
-        except (OSError, ValueError, KeyError, TypeError):
-            try:
-                p.rename(p.with_suffix(".bad"))
-            except OSError:
-                pass
-            continue
-        rows = tuple(int(r) for r in (d.get("rows") or []) if str(r).isdigit())
-        try:
-            dropped_at = float(d.get("at") or 0)
-        except (TypeError, ValueError):
-            dropped_at = 0.0
-        out.append((p, Event(key=key, category=cat, title=_short(title, 300), detail=_short(d.get("detail"), 900),
-                             source=str(d.get("source") or "drop"), ref=str(d.get("ref") or ""),
-                             person=str(d.get("person") or ""), origin=str(d.get("origin") or ""), rows=rows,
-                             since=dropped_at)))
+            fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                raw = f.read(MAX_DROP + 1)
+            if len(raw) > MAX_DROP:
+                raise ValueError("too large")
+            d = json.loads(raw.decode("utf-8"))
+            at = d.get("at")
+            at = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= at < 1e11 else 0.0
+            rows = d.get("rows")
+            rows = tuple(int(r) for r in rows[:50] if str(r).isascii() and str(r).isdigit() and len(str(r)) < 19) if isinstance(rows, list) else ()
+            out.append((p, Event(key=str(d["key"])[:300], category=str(d.get("category") or "reply_to_ask")[:60],
+                                 title=_short(str(d["title"]), 300), detail=_short(str(d.get("detail") or ""), 900),
+                                 source=str(d.get("source") or "drop")[:60], ref=str(d.get("ref") or "")[:120],
+                                 person=str(d.get("person") or "")[:120], origin=str(d.get("origin") or "")[:300], rows=rows, since=at)))
+        except Exception:  # anything odd in one file sets that file aside, and the rest go on
+            set_aside(p)
     return out

@@ -10,7 +10,7 @@ When you run a team of Hermes agents, everything wants your attention: a card wa
 
 It keeps two rhythms. A **morning brief** (7:30 AM by default) lists what is waiting on you and the items that could wait. A **check every few hours** (3 by default) runs your standing watches and stays silent unless something needs you. Between briefs you hear only about what can't wait.
 
-It never messages anyone but you. It can record the orchestrator's yes or no on an agent's request, under limits you set; it never sends or runs anything itself.
+It writes only into your own chats: the local chat you're in, the phone chat you set, and, when a reply you were waiting for arrives, the chat of yours that asked. It can record the orchestrator's yes or no on an agent's request, under limits you set; it never sends or runs anything itself.
 
 ## Settings, in plain words
 
@@ -135,18 +135,20 @@ Installing the desk never replays a brief it missed: installed after today's bri
 
 Some items need you and nobody else. The desk calls these T2: a client escalation that didn't come from a Kanban card, a support ticket on your list, an approval ask the orchestrator forwarded, or a blocked card whose title carries the tag `(T2)`, `T2:` or `T2 ·` or whose block reason starts with `T2:`. A card that only mentions T2 isn't tagged.
 
-A T2 item skips triage and is told to you now (quiet hours still apply). If you haven't answered after 4 hours it is repeated once. After that it sits at the top of every morning brief under "Your list". Timeouts, digests and briefs never close it. It closes when the orchestrator calls `front_desk_triage` with `handled` and a `quote` of your own words, or when its card is done or archived on the board.
+A T2 item skips triage and is told to you now (quiet hours still apply). If you haven't answered after 4 hours it is repeated once. After that it sits at the top of every morning brief under "Your list". Timeouts, digests and briefs never close it. It closes when the orchestrator calls `front_desk_triage` with `handled` and a `quote` of your own words (checked, see below), or when its card is done or archived on the board.
 
 ## Approval asks
 
 One way for a helper agent to ask before it acts: `front_desk_escalate(kind="approval_ask", class, target, title, preview, evidence, card, owner_item)`. The class is `send`, `spend`, `spin` (deploy or change settings), `scrub` (delete or change data) or `rules`.
 
-- The ask is one row in `~/.hermes/axiom/approvals.jsonl`: append-only, readable only by you, shared by every profile. The preview is kept only as a sha256. The agent parks its card with the reason `ASK-xxxxxxxx: ...`.
+- The ask is one row in the approvals ledger: append-only, readable only by you, shared by every profile. The ledger holds only a sha256 of the preview. The preview itself is a private file beside it (`asks/`) until the ask is decided. The agent parks its card with the reason `ASK-xxxxxxxx: ...`.
 - The orchestrator decides with `front_desk_verdict`: `approve` or `refuse`, naming the rule it rests on, or `forward` to you. Approve and refuse comment on the agent's card and unblock it. An ask never times out to you; after 15 minutes without a verdict it is put before the orchestrator once more.
 - `owner_item` is a number from your own list of things only you decide. An ask that carries one, or has class `rules`, can't be approved by the orchestrator. It can only be forwarded or refused.
-- A forward becomes a T2 item. It closes with `verdict="owner_answer"`, your exact words, and what they decide.
+- **The approver sees what would really go.** For a send, the preview is the exact command. The desk shows it, with the text of any message file it names, next to the asker's own title, and a verdict counts only for what was shown. If the command or a file changed since, the verdict comes back once with the new text to read. The signed row carries a hash of the command and each file, and Gatekeeper releases nothing else.
+- A forward becomes a T2 item, with the command in it. It closes with `verdict="owner_answer"`, your exact words, and what they decide.
+- **Your words are checked.** A quote counts only when you typed it in your own chat in the last day: after you were asked, or up to an hour before if it's three words or more. The desk keeps your last 60 messages in memory for this, never on disk, so after a restart you say it again.
 - Only the profile named in `orchestrator_profile` gives verdicts, never a delegated sub-agent or a Kanban worker, and never on its own ask. The one exception is an ask filed by one of its own Kanban workers, and only while that worker's card is live: the ask must come from the card's newest run, name the same card, and be less than a day old. An old card backs nothing.
-- **A verdict needs you there.** Not looking like a worker proves nothing, so the desk asks for proof of your own open session. When you type in the orchestrator's chat, the desk makes a ticket for that chat, in memory only: never written, logged, put in an environment or shown to the model. It runs out 15 minutes after your last input (`verdict_minutes`, 1 to 120). No ticket, no verdict: asks that come in while you're away wait for you.
+- **A verdict needs you there.** Not looking like a worker proves nothing, so the desk asks for proof of your own open session. When you type in the orchestrator's chat, or in the phone chat you set, the desk makes a ticket for that chat, in memory only: never written, logged, put in an environment or shown to the model. It runs out 15 minutes after your last input (`verdict_minutes`, 1 to 120). No ticket, no verdict: asks that come in while you're away wait for you.
 - By default the ticket also needs the Hermes desktop app (or any client that reports your own activity). A terminal session doesn't count, because a script can start one and type into it. If you work only in a terminal, set `verdict_sessions: typed`; any program running as you can then open such a session itself. Hermes before v0.23.4 can't report activity, so there only `typed` gives verdicts.
 
 Verdict rows are signed with a key kept next to the ledger (`approvals.key`, 0600). [Gatekeeper](https://github.com/percyhendrux123-prog/hermes-gatekeeper) can use a signed approval to let one held send through, once. Front Desk itself never sends or runs the approved action.
@@ -211,7 +213,7 @@ The new parts use presence in one place: picking where the morning brief and a b
 ## Install
 
 ```bash
-hermes plugins install <owner>/hermes-front-desk
+hermes plugins install percyhendrux123-prog/hermes-front-desk
 hermes config set plugins.entries.front-desk.allow_gateway_injection true
 hermes plugins enable front-desk
 ```
@@ -237,14 +239,14 @@ For scripts: `hermes front-desk escalate --category cron_error --title "Backup f
 What it reads, writes and runs, checked against the code. The same facts in one sentence, as used in the plugin catalog entry, are in `CATALOG-DISCLOSURE.txt`.
 
 - **Writes** inside its data dir `<hermes home>/plugin-data/front-desk/`: `desk.db` (SQLite: escalation titles, short details, decisions, timestamps, daily alert counts, a pending rule offer, your quoted answers to T2 items, support ticket ids, titles and times) and `settings.yaml` (+ `settings.yaml.bak`). `settings_path` can point the settings elsewhere.
-- **Writes** outside it: `~/.hermes/axiom/approvals.jsonl` (or `ledger_path`) and `approvals.key` beside it, once an approval ask is filed. The ledger holds asks, verdicts and your quoted answers.
+- **Writes** outside it: the approvals ledger (`ledger_path`; else an `approvals.jsonl` already in a folder under `~/.hermes`; else `~/.hermes/approvals/approvals.jsonl`), with `approvals.key` and `asks/` beside it, once an approval ask is filed. The ledger holds asks, verdicts and your quoted answers.
 - **Writes to the Kanban board** through the host's own functions (never raw SQL): for a watch you marked `card: true`, one unassigned card per watch and a comment per breach; for an approval ask, a comment with the verdict on the asker's card, and unblocking that card if it is blocked. Nothing else on the board is ever changed.
-- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, the first 4,000 characters of a card's text for matching only, statuses, block reasons, summaries, worker process ids), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
+- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, the first 4,000 characters of a card's text for matching only, statuses, block reasons, summaries, worker process ids, a run's number and times), the files a waiting send names (to show them to the approver), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
 - **Inbound messages:** the `pre_gateway_dispatch` hook only observes. It never skips or rewrites a message, and it stores the name you gave that person and the chat id, never the message text. It records only senders you listed under `people`.
-- **Sends:** only through `ctx.inject_message`, and only to the orchestrator's live session or the phone chat you configured. It never auto-picks a chat.
+- **Sends:** only through `ctx.inject_message`, and only into your own chats: the orchestrator's live session, the phone chat you configured, or, for a reply you were waiting for, a local chat you typed in before. A drop file that names any other chat is not delivered there.
 - **Background work:** a short-lived thread runs one poll-and-deliver pass. It starts from a Kanban dispatcher tick, a turn or an inbound gateway message, at most every 20 seconds. A board event (`kanban_task_blocked` / `kanban_task_completed`) or a `front_desk_escalate` call starts one right away. There is never more than one pass at a time, no long-running thread, and no timer of its own. The gateway hook only puts the sender on an in-memory queue. That pass does the matching and storing, so the hook never touches disk.
 - **Runs** one command: `/bin/ps`, when `front_desk_verdict` is called, as a second check that the session wasn't started by a Kanban worker. If the check fails, the verdict is refused.
-- **Keeps in memory only:** which local chat you last typed in and when your last input was, to allow verdicts there for a few minutes.
+- **Keeps in memory only:** which of your chats you last typed in and when, to allow verdicts there for a few minutes, and your last 60 messages for a day, to check a quote.
 - **None of:** network calls, Hermes child sessions, telemetry, or edits to Hermes config. The only secret it holds is the ledger key it creates.
 - **Private imports**, each wrapped so it fails open: `hermes_cli.plugin_session.session_key()` (the routing key for the live session; v0.23.3 has no public form of it), `hermes_cli.kanban_db.kanban_db_path()` (where the board is; falls back to `<hermes home>/kanban.db`), `hermes_cli.profiles.current_profile_name()` (whose session this is; falls back to `$HERMES_PROFILE_NAME`), `hermes_cli.kanban_db.create_task` / `add_comment` / `unblock_task` with `hermes_cli.kanban_db_connect.connect_closing` (watch cards and verdicts only; no public plugin API for Kanban writes exists yet, and without them watch cards are simply off), `hermes_constants.get_hermes_home()` (falls back to `$HERMES_HOME` or `~/.hermes`) and `plugins.plugin_storage.plugin_data_dir()` (falls back to `<hermes home>/plugin-data/front-desk`; the public `ctx.state.data_dir` points at a differently named `plugin-data/agent-plugin-…` directory, so switching to it would orphan existing settings and history).
 
