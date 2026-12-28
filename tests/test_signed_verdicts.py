@@ -46,23 +46,57 @@ class SelfApproval(AskCase):
         import sqlite3
         self.kdb = self.tmp / "kanban.db"
         con = sqlite3.connect(self.kdb)
-        con.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, assignee TEXT, created_at INTEGER, started_at INTEGER, "
-                    "status TEXT)")
+        con.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, assignee TEXT, status TEXT, current_run_id INTEGER)")
+        con.execute("CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, started_at INTEGER, ended_at INTEGER)")
         now = self.clock()
-        con.executemany("INSERT INTO tasks VALUES (?,?,?,?,?)", [
-            ("t_a0a0a1", "default", now - 600, now - 500, "running"),   # a real worker card
-            ("t_b0b0b1", "helper", now - 600, now - 500, "running"),    # another profile's card
-            ("t_c0c0c1", "default", now + 600, now + 700, "running"),   # started after the ask
-            ("t_d0d0d1", "default", now - 86400 * 30, now - 86400 * 30, "done"),  # old finished card
-            ("t_e0e0e1", "default", now - 600, now - 500, "blocked"),   # parked on the ask
+        con.executemany("INSERT INTO tasks VALUES (?,?,?,?)", [
+            ("t_a0a0a1", "default", "running", 11),   # a real worker card
+            ("t_b0b0b1", "helper", "running", 12),    # another profile's card
+            ("t_c0c0c1", "default", "running", 13),   # its run started after the ask
+            ("t_d0d0d1", "default", "done", None),    # old finished card
+            ("t_e0e0e1", "default", "blocked", None),  # parked on the ask
+            ("t_f0f0f1", "default", "blocked", None),  # an old card blocked weeks ago
+            ("t_a1a1a2", "default", "todo", None),    # never started
+            ("t_b1b1b2", "default", "running", 21),   # on its second run
         ])
+        old = now - 86400 * 20
+        con.executemany("INSERT INTO task_runs VALUES (?,?,?,?)", [
+            (11, "t_a0a0a1", now - 500, None), (12, "t_b0b0b1", now - 500, None), (13, "t_c0c0c1", now + 700, None),
+            (14, "t_d0d0d1", now - 500, now + 60), (15, "t_e0e0e1", now - 500, now + 60), (16, "t_f0f0f1", old, old + 600),
+            (20, "t_b1b1b2", now - 900, now - 600), (21, "t_b1b1b2", now - 500, None)])
         con.commit()
         con.close()
         self.desk.kanban_db = self.kdb
 
-    def worker_ask(self, task="t_a0a0a1"):
-        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": task}):
-            return self.ask(frm="default", evidence=["send_key:abc123abc123abc123abc123"])
+    RUNS = {"t_a0a0a1": 11, "t_b0b0b1": 12, "t_c0c0c1": 13, "t_d0d0d1": 14, "t_e0e0e1": 15, "t_f0f0f1": 16, "t_b1b1b2": 21}
+
+    def worker_ask(self, task="t_a0a0a1", run=None, **kw):
+        run = str(self.RUNS.get(task, 11) if run is None else run)
+        kw.setdefault("card", task)
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": task, "HERMES_KANBAN_RUN_ID": run}):
+            return self.ask(frm="default", evidence=["send_key:abc123abc123abc123abc123"], **kw)
+
+    def self_approve(self, aid):
+        return self.desk.verdict(aid, "approve", by="default", gate_rule="v3", self_ok=True)["ok"]
+
+    def test_an_old_card_cannot_back_a_self_approval(self):
+        self.assertFalse(self.self_approve(self.worker_ask("t_f0f0f1")))
+        self.assertFalse(self.self_approve(self.worker_ask("t_a1a1a2", run=16)))
+
+    def test_only_the_run_that_filed_the_ask_counts(self):
+        self.assertFalse(self.self_approve(self.worker_ask("t_b1b1b2", run=20)))  # an earlier run
+        self.assertFalse(self.self_approve(self.worker_ask("t_a0a0a1", run="")))
+        self.assertFalse(self.self_approve(self.worker_ask("t_a0a0a1", run=21)))  # another card's run
+        self.assertTrue(self.self_approve(self.worker_ask("t_b1b1b2")))
+
+    def test_an_ask_that_names_another_card_is_refused(self):
+        self.assertFalse(self.self_approve(self.worker_ask(card="t_e0e0e1")))
+        self.assertTrue(self.self_approve(self.worker_ask(card="t_a0a0a1")))
+
+    def test_a_day_old_ask_is_refused(self):
+        aid = self.worker_ask("t_e0e0e1")
+        self.clock.advance(24 * 3600 + 1)
+        self.assertFalse(self.self_approve(aid))
 
     def test_signed_verdictsr2_f4_asker_task_must_be_a_real_default_card(self):
         for task in ("t_ffffff", "t_b0b0b1", "t_c0c0c1", "not-a-task"):

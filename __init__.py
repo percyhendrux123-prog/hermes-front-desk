@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .front_desk import approvals as _approvals, notify_cmd, settings as settings_mod
+from .front_desk import proof as _proof
 from .front_desk import workerguard as _workerguard
-from .front_desk.desk import Board, Desk
+from .front_desk.desk import LOCAL_SURFACES, Board, Desk
 from .front_desk.policy import Event, classify, match_person
-from .front_desk.presence import detect_viewers_fn
+from .front_desk.presence import MARKER, detect_viewers_fn
 from .front_desk.settings import CATEGORIES
 from .front_desk.store import Store
 
@@ -141,10 +142,35 @@ class Plugin:
             ledger=Path(ledger).expanduser() if ledger else _approvals.LEDGER,
             boss_names=self._boss_names(ctx),
         )
+        self.tickets = _proof.Tickets(*self._proof_settings(ctx))
         self._pump_lock = threading.Lock()
         self._last_pump = 0.0
         self._probed = False
         self._inbound: deque = deque(maxlen=1000)  # filled by the gateway hook, drained by the pump
+
+    @staticmethod
+    def _proof_settings(ctx) -> tuple:
+        """``verdict_sessions`` ("app" or "typed") and ``verdict_minutes`` (1-120). Anything odd reads as the strict default."""
+        get = ctx.get_config if hasattr(ctx, "get_config") else (lambda k, d=None: d)
+        minutes = get("verdict_minutes", 15)
+        ok = isinstance(minutes, int) and not isinstance(minutes, bool) and 1 <= minutes <= 120
+        return str(get("verdict_sessions", "app") or "app"), (minutes if ok else 15) * 60
+
+    def _person_typed(self, key: str, surface: str, message: str, viewers: Optional[list]) -> None:
+        """A person's own message in a local session makes the verdict ticket for that session."""
+        if surface not in LOCAL_SURFACES or not message.strip() or message.lstrip().startswith(MARKER):
+            return
+        try:
+            fork = getattr(self.ctx, "fork_origin", None)
+            if callable(fork) and fork():
+                return
+            read = getattr(self.ctx, "session_source", None)
+            source = str(read() or "") if callable(read) else ""
+        except Exception:
+            return
+        if _workerguard.kanban_env():
+            return
+        self.tickets.person_typed(key, time.time(), viewers=viewers, source=source)
 
     @staticmethod
     def _boss_names(ctx) -> tuple:
@@ -268,8 +294,11 @@ class Plugin:
                 self._probed = True
                 log.debug("front-desk: first turn key=%s surface=%s automated=%s viewers=%s",
                           bool(key), surface, automated, None if automated else len(self._viewers() or []))
+            viewers = None if automated else self._viewers()
+            if not automated:
+                self._person_typed(key, surface, str(kw.get("user_message") or ""), viewers)
             self.desk.note_turn(session_key=key, surface=surface, user_message=str(kw.get("user_message") or ""),
-                                viewers=None if automated else self._viewers(), automated=automated)
+                                viewers=viewers, automated=automated)
             self.kick()
             live = self.desk.live_session() or {}
             if automated or not key or live.get("session_key") != key:
@@ -370,8 +399,16 @@ class Plugin:
             return json.dumps({"ok": False, "error": (
                 f"A kanban worker cannot give verdicts ({why}). Park the card on the ASK id; the "
                 "orchestrator decides from its own session.")})
+        # Not looking like a worker proves nothing. The session has to hold a ticket that only a
+        # person typing in it can make (proof.py).
+        key, now = self._session()[0], time.time()
+        why = self.tickets.refusal(key, now)
+        if why:
+            return json.dumps({"ok": False, "error": (
+                f"No verdict: {why}. Verdicts are given from the owner's own chat, within "
+                f"{int(self.tickets.ttl_s // 60)} minutes of his last message there. Nothing was recorded.")})
         res = self.desk.verdict(
-            str(args.get("ask_id") or ""), str(args.get("verdict") or ""), by=by,
+            str(args.get("ask_id") or ""), str(args.get("verdict") or ""), by=by, proof=self.tickets.record(key, now),
             gate_rule=str(args.get("gate_rule") or ""), note=str(args.get("note") or ""),
             evidence=args.get("evidence"), owner_item=args.get("owner_item"), until=str(args.get("until") or ""),
             quote=str(args.get("quote") or ""), owner_decision=str(args.get("owner_decision") or ""),

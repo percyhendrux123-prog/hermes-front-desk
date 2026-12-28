@@ -1,6 +1,6 @@
 name: front-desk
 label: Front Desk
-version: 0.4.0
+version: 0.5.0
 manifest_version: 2
 api_version: 1
 description: >
@@ -47,6 +47,16 @@ config_schema:
     default: ""
     label: Approvals ledger
     description: "Append-only verdict ledger shared by every profile. Empty = ~/.hermes/axiom/approvals.jsonl."
+  verdict_sessions:
+    type: string
+    default: "app"
+    label: Where verdicts may come from
+    description: "app = a chat you typed in while the Hermes app reported your activity. typed = any local chat somebody typed in, terminals included; a script can open one of those itself."
+  verdict_minutes:
+    type: integer
+    default: 15
+    label: Minutes a verdict is possible after your last input
+    description: "1 to 120. After that, asks wait until you type in the orchestrator's chat again."
   boss_names:
     type: list
     default: []

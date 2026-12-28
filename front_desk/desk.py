@@ -406,7 +406,8 @@ class Desk:
             return {"ok": False, "error": "no approvals ledger is configured on this desk"}
         try:
             row = approvals.make_ask(args, from_profile=from_profile, now=self.clock(), tz=self._tz(),
-                                     asker_task=os.environ.get("HERMES_KANBAN_TASK", ""))
+                                     asker_task=os.environ.get("HERMES_KANBAN_TASK", ""),
+                                     asker_run=os.environ.get("HERMES_KANBAN_RUN_ID", ""))
         except approvals.AskError as exc:
             return {"ok": False, "error": str(exc)}
         approvals.append(row, self.ledger)
@@ -465,7 +466,7 @@ class Desk:
 
     def verdict(self, ask_id: str, verdict: str, *, by: str, gate_rule: str = "", note: str = "",
                 evidence: Any = None, owner_item: Any = None, until: str = "", quote: str = "",
-                owner_decision: str = "", self_ok: bool = False) -> dict:
+                owner_decision: str = "", self_ok: bool = False, proof: Optional[dict] = None) -> dict:
         """The orchestrator's one verdict path. Every call that passes the hard lines is a ledger row."""
         ask_id = str(ask_id or "").strip()
         if self.ledger is None:
@@ -490,6 +491,8 @@ class Desk:
         else:
             row = approvals.make_verdict(st, verdict, by=by, now=now, gate_rule=gate_rule, note=note,
                                          evidence=evidence, owner_item=item, until=until, tz=tz)
+        if proof:
+            row["proof"] = proof
         approvals.sign(row, approvals.load_key(self.ledger, create=True))
         approvals.append(row, self.ledger)
         self.poll_asks()
@@ -510,29 +513,38 @@ class Desk:
                             }.get(verdict, f"The boss's answer is logged ({final}).")}
 
     def _worker_ask_is_real(self, ask: dict, by: str) -> bool:
-        """The ask's asker_task names a real kanban card assigned to the approver's profile, which
-        had started before the ask was filed. Read-only; any doubt means no."""
-        task = str(ask.get("asker_task") or "").strip()
-        if not task or self.kanban_db is None or not re.match(r"^t_[0-9a-f]{6,}$", task):
+        """The ask came from the run that is this card's newest one, on a live card of the approver's
+        profile, within the last day. An old card, another run of the same card, or an ask that names
+        two different cards backs nothing. Read-only; any doubt means no."""
+        task, run = str(ask.get("asker_task") or "").strip(), str(ask.get("asker_run") or "").strip()
+        if not task or self.kanban_db is None or not re.match(r"^t_[0-9a-f]{6,}$", task) or not re.match(r"^[0-9]{1,18}$", run):
+            return False
+        if str(ask.get("card") or task) != task:
             return False
         try:
             import sqlite3
             con = sqlite3.connect(f"file:{self.kanban_db}?mode=ro", uri=True, timeout=5)
             try:
-                row = con.execute("SELECT assignee, COALESCE(started_at, created_at), status FROM tasks "
-                                  "WHERE id=?", (task,)).fetchone()
+                row = con.execute("SELECT assignee, status, current_run_id FROM tasks WHERE id=?", (task,)).fetchone()
+                last = con.execute("SELECT id, started_at, ended_at FROM task_runs WHERE task_id=? "
+                                   "ORDER BY id DESC LIMIT 1", (task,)).fetchone()
             finally:
                 con.close()
         except Exception:
             return False
-        if not row or row[0] != by:
+        if not row or not last or row[0] != by or int(last[0]) != int(run):
             return False
-        # the card must still be live work. A done or archived card can't stand behind a
-        # fresh ask, or any old card id would let the orchestrator approve its own ask.
-        if str(row[2] or "") not in ("running", "blocked", "ready", "todo"):
+        # running: that very run is still going. blocked: that run parked the card on this ask.
+        if row[1] == "running":
+            if row[2] is None or int(row[2]) != int(run):
+                return False
+        elif row[1] != "blocked":
             return False
         try:
-            return float(row[1] or 0) <= float(ask.get("t") or 0) + 5
+            filed = float(ask.get("t") or 0)
+            if not 0 <= self.clock() - filed <= approvals.SELF_ASK_S:
+                return False
+            return float(last[1]) <= filed + 5 and (last[2] is None or float(last[2]) >= filed - 5)
         except (TypeError, ValueError):
             return False
 

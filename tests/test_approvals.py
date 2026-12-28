@@ -276,7 +276,8 @@ class PluginWiring(unittest.TestCase):
             def get_config(self, key, default=None):
                 return str(ledger) if key == "ledger_path" else default
 
-        _, p, _, _ = load_plugin(Ctx())
+        ctx = Ctx(viewers=[{"idle_seconds": 2, "basis": "page"}])
+        _, p, _, _ = load_plugin(ctx)
         self.assertEqual(p.desk.ledger, ledger)
         os.environ["HERMES_PROFILE_NAME"] = "helper"
         res = json.loads(p.tool_escalate({"kind": "approval_ask", "class": "send", "target": "@x",
@@ -301,6 +302,9 @@ class PluginWiring(unittest.TestCase):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN_")}
         p.desk.kanban_db = None
         with mock.patch.dict(os.environ, clean, clear=True):
+            early = json.loads(p.tool_verdict({"ask_id": aid, "verdict": "approve", "gate_rule": "rule 1"}))
+            self.assertIn("No verdict", early["error"])  # nobody has typed here yet
+            ctx.hooks["pre_llm_call"](user_message="go ahead", platform="desktop")
             ok = json.loads(p.tool_verdict({"ask_id": aid, "verdict": "approve", "gate_rule": "rule 1"}))
         self.assertTrue(ok["ok"], ok)
         self.assertEqual([json.loads(x)["row"] for x in ledger.read_text().splitlines()], ["ask", "verdict"])

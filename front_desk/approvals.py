@@ -28,6 +28,7 @@ VERDICTS = ("approve", "refuse", "forward")
 OWNER_ITEMS = range(1, 100)      # the owner's own numbered list of things only he decides
 ALWAYS_FORWARD = {"rules"}       # 2b: the orchestrator decides no rule change alone
 ASK_ID = re.compile(r"^ASK-[0-9a-f]{8}$")
+SELF_ASK_S = 24 * 3600           # an ask the orchestrator's own worker filed can be approved for a day
 VERDICT_SLA_S = 15 * 60          # a verdict within 15 minutes
 CLIP = 200
 
@@ -172,7 +173,8 @@ def state(rows: Iterable[dict], ask_id: str) -> dict:
     return st
 
 
-def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: str = "") -> dict:
+def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: str = "",
+             asker_run: str = "") -> dict:
     cls = str(args.get("class") or args.get("ask_class") or "").strip().lower()
     if cls not in CLASSES:
         raise AskError(f"class must be one of {', '.join(CLASSES)}")
@@ -196,7 +198,7 @@ def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: 
         "class": cls, "target": target, "title": title,
         "preview_sha256": hashlib.sha256(preview.encode("utf-8")).hexdigest() if preview else "",
         "evidence": _evidence(args.get("evidence")), "owner_item": item,
-        "asker_task": _clip(asker_task, 40),
+        "asker_task": _clip(asker_task, 40), "asker_run": _clip(asker_run, 20),
     }
 
 
@@ -252,7 +254,7 @@ def make_verdict(st: dict, verdict: str, *, by: str, now: float, gate_rule: str 
         "note": _clip(note, 300),
         # what gatekeeper needs, inside the signed row (the ask row itself is unsigned).
         "send_keys": [e for e in ask.get("evidence") or [] if str(e).startswith("send_key:")],
-        "asker_task": ask.get("asker_task", ""),
+        "asker_task": ask.get("asker_task", ""), "asker_run": ask.get("asker_run", ""),
         "self_approved": verdict == "approve" and ask.get("from") == by,
     }
 

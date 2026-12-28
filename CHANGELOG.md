@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- A verdict now needs proof of your own open chat: you typed there, and the desktop app reported you there, within `verdict_minutes` (15). Before, anything that didn't look like a worker could decide, so a detached process with a clean environment passed.
+- The orchestrator can approve its own worker's ask only from that card's newest run, for the same card, within a day. Before, any unfinished card counted.
+- The signed verdict row says how long ago your last input was and names the chat by a hash.
+- New settings `verdict_minutes` and `verdict_sessions`.
+- **Before you upgrade:** verdicts wait while you're away. Asks filed by an older version carry no run number, so the orchestrator can't approve its own worker's old asks; file them again.
+
 ## 0.4.0
 
 Covers 0.3.0, which was never published here.
