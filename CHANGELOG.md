@@ -9,6 +9,7 @@
 - You decide a forwarded ask with one line, `yes ASK-...` or `no ASK-...`, sent by itself. The desk reads the decision from your message; the agent no longer passes in a quote or a decision. Another T2 item closes on a message that starts with its number.
 - A no is final and works after a yes, also on something the orchestrator approved. The desk writes it down itself.
 - Standing approvals: work you approved in advance goes through as `standing rule S-n`, inside an exact command, a number per day and an end date. You turn one on and off with the same two lines. `/notify standing` lists them.
+- A standing approval takes files only from the one folder it names, of ordinary kinds and not through a link. Your yes counts only for the exact rule you were shown. One still waiting to go counts toward the number a day. An ask row the desk didn't sign never goes on one.
 - On the phone, an answer is one plain message you wrote. Forwarded, joined and captioned messages don't count. A voice note, a picture or words that redirect a running turn stop an earlier yes.
 - A send names its files by their full path, or it is turned back.
 - A notice is stored with its words in one step, and every line of the asker's text is marked.
@@ -19,7 +20,7 @@
 - A reply notice goes only to your own chats. Before, a drop file could point it at any chat.
 - One odd drop file or ledger row no longer stops the rest. The ledger lock and reads have limits.
 - New settings `verdict_minutes` and `verdict_sessions`.
-- **Before you upgrade:** stop the gateway, upgrade Gatekeeper to 0.3.0 in the same step, then start. The two need each other: with an older Gatekeeper no approval releases a send. Verdicts wait while you're away. Asks filed by an older version carry no run number, so the orchestrator can't approve its own worker's old asks; file them again. Answers in your own words ("yes, send it") no longer decide a forwarded ask.
+- **Before you upgrade:** stop the gateway, upgrade Gatekeeper to 0.3.0 in the same step, then start. The two need each other: an older Gatekeeper doesn't know that a no is final. Going back needs a step of its own; see "Approvals in advance" in the README. Verdicts wait while you're away. Asks filed by an older version carry no run number, so the orchestrator can't approve its own worker's old asks; file them again. Answers in your own words ("yes, send it") no longer decide a forwarded ask.
 
 ## 0.4.0
 

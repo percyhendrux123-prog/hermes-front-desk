@@ -22,7 +22,7 @@ def clean_env():
 
 class Proof(unittest.TestCase):
     def setUp(self):
-        self.ledger = Path(tempfile.mkdtemp(prefix="fd-ledger-", dir=os.environ.get("TMPDIR"))) / "approvals.jsonl"
+        self.ledger = Path(tempfile.mkdtemp(prefix="fd-ledger-", dir=os.environ.get("TMPDIR"))).resolve() / "approvals.jsonl"
         env = mock.patch.dict(os.environ, clean_env(), clear=True)
         env.start()
         self.addCleanup(env.stop)

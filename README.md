@@ -166,22 +166,25 @@ An agent proposes one as an ask of class `rules` whose preview is this:
 
 ```json
 {"standing": "S-1", "name": "Weekly report to the community", "class": "send",
- "command": ["hermes", "send", "--to", "telegram:-100", "--file", "<file>"],
+ "command": ["hermes", "send", "--to", "telegram:-100", "--file", "<file>"], "folder": "/Users/you/outbox",
  "from": ["default"], "per_day": 1, "max_chars": 3500, "ends": "2027-06-30",
  "his_words": "send the weekly update once it is reviewed", "said_on": "2026-12-01", "review": true}
 ```
 
 - You are shown it in plain words, and turn it on with `yes ASK-...`. `/notify standing` lists the ones in force. `no ASK-...` takes one back.
-- The rule lives in your signed answer in the ledger, with its hash. There is no list file to edit, and an edited row stops counting.
+- The rule lives in your signed answer in the ledger, with its hash. There is no list file to edit, and an edited row stops counting. The row that passed the rule to you is signed with the hash of what you were shown; if the text changed after that, your yes turns nothing on.
 - An ask that fits goes through at once, as `standing rule S-1`. It is never recorded as your answer, and it is listed in the next brief. One that doesn't fit goes the ordinary way, with the reason on it.
 - `<file>` is one text file by its full path. `<text>` is one quoted message, or `"$(cat /full/path)"`. Nothing else in the command may differ, so who it goes to is always fixed.
+- Files come only from the one `folder` the rule names (folders inside it count). It can't be your home folder, anything above it or a hidden folder. A file reached through a link doesn't count, and only `.txt` and `.md` do, plus common pictures, clips, sound and PDFs with `media`. A rule without a `folder` takes no files. The kind is read from the name, and an agent that can read a file can also copy it into the folder, so don't give a rule to a profile you wouldn't let read your files.
 - Optional: `hours` (`"08:00-20:00"`), `media` (pictures, clips and PDFs may go) and `review`. With `review`, the ask names a finished card of the last 7 days (evidence `review:t_...`), other than its own, whose result contains the first 16 characters of the text's sha256.
 - Only `send` and `spin` can stand. Money, deletes and rule changes are asked each time. A rule lasts a year at most.
-- Gatekeeper checks the rule again for itself before it releases a send. How often, the hours, the length and the review are checked by the desk only.
+- `per_day` counts sends in any 24 hours, by when they went. One that is let through but hasn't gone yet counts too.
+- The desk signs each ask it files. An ask row nobody signed is put to the orchestrator the ordinary way, never on a standing approval.
+- Gatekeeper checks the rule again for itself before it releases a send, its hours included. How often, the folder, the length and the review are checked by the desk only.
 
 Verdict rows are signed with a key kept next to the ledger (`approvals.key`, 0600). [Gatekeeper](https://github.com/percyhendrux123-prog/hermes-gatekeeper) can use a signed approval to let one held send through, once. Front Desk itself never sends or runs the approved action.
 
-Front Desk and Gatekeeper have to agree on what the rows mean. Both carry the same number, `APPROVALS_CONTRACT`; upgrade them together, with the gateway stopped. An older Gatekeeper releases nothing on this version's rows.
+Front Desk and Gatekeeper have to agree on what the rows mean. Both carry the same number, `APPROVALS_CONTRACT`; upgrade them together, with the gateway stopped. An older Gatekeeper doesn't know that a no is final, so a yes you took back can count again there for a day. If you go back to one, first mark every ask in its `approval_uses` table as used, or replace `approvals.key`.
 
 This isn't a sandbox: a program running as you can read the key and sign its own row, without the verdict tool. That goes for standing approvals too. Nothing in this layer can stop that, because the key has to be where the desk can use it. For sends, Gatekeeper's optional [send door](https://github.com/percyhendrux123-prog/hermes-gatekeeper#the-send-door-when-the-agent-can-write-its-own-scripts) closes it: the key, the send login and your yes belong to another OS user, and a row in this ledger opens nothing there.
 

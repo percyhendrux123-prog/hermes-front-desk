@@ -496,11 +496,15 @@ class Desk:
             rules = [e for e in self.standing_rules(rows) if e["rule"]["class"] == ask.get("class")]
             if not rules:
                 return
+            if not approvals.signed(ask, approvals.load_key(self.ledger)):
+                ev = self._ask_event(ask_id)
+                self.store.transition(ev["id"], (ev["status"],), note="No standing approval: the ask isn't signed by the desk, so who it is from is only a claim.")
+                return
             what, why = approvals.shown(self.ledger, ask), []
             for e in rules:
                 rule = e["rule"]
                 used = sum(r.get("row") == "verdict" and r.get("verdict") == "standing" and r.get("standing") == rule["standing"]
-                           and float(r.get("t") or 0) > now - 24 * 3600 for r in rows)
+                           and approvals.last_use(self.ledger, r) > now - 24 * 3600 for r in rows)  # Gatekeeper lets one wait a day at most
                 no = standing.misfit(rule, ask, what, now=self._now_dt(now), used=used, reviewed=lambda sha: self._reviewed(ask, sha))
                 if no:
                     why.append(f"{rule['standing']}: {no}")
@@ -589,7 +593,7 @@ class Desk:
             self.store.answer(ev["id"], str(r.get("quote") or ""), now, f"Owner: {r.get('verdict')}")
         elif r.get("verdict") == "forward":
             # Status and words in one step: another pass may send the notice the moment it is due.
-            copy, why = self._for_his_eyes(approvals.state(approvals.read(self.ledger)[0], ev["ref"])["ask"] or {})
+            copy, why = self._for_his_eyes(self._as_passed_on(approvals.state(approvals.read(self.ledger)[0], ev["ref"])["ask"] or {}, r))
             self.store.transition(ev["id"], ("pending", "logged", "digest"), status="notify", tier="T2",
                                   decided_by="orchestrator_forward", level="interrupt",
                                   title=f"FOR YOU (T2) approval {ev['ref']}: {ev['title'].split(': ', 1)[-1]}"[:300],
@@ -657,8 +661,8 @@ class Desk:
             _, why = self._for_his_eyes(st["ask"])
             if why:
                 return {"ok": False, "error": why}
-        elif said and said[0] == "approve" and st["ask"].get("class") == "rules":
-            rule, why = self._rule_in(st["ask"], rows)
+        elif said and said[0] == "approve" and "rules" in (st["ask"].get("class"), st["verdict"].get("class")):
+            rule, why = self._rule_in(st["ask"], st["verdict"], rows)
             if why:
                 return {"ok": False, "error": why}
         now, tz = self.clock(), self._tz()
@@ -670,6 +674,8 @@ class Desk:
         if proof:
             row["proof"] = proof
         row.update(covers)
+        if verdict == "forward" and st["ask"].get("class") == "rules":  # his yes counts only for these exact words
+            row["preview_sha256"] = st["ask"].get("preview_sha256") or ""
         if rule:  # his yes carries the whole rule, signed with it, so it can't change afterwards
             row.update(standing=rule, standing_sha256=standing.digest(rule))
         approvals.sign(row, approvals.load_key(self.ledger, create=True))
@@ -698,8 +704,15 @@ class Desk:
                                 f" Standing approval {rule['standing']} is on." if rule else "")) + (
                                 " Too late for that send: it already went." if final == "refuse" and approvals.was_used(self.ledger, ask_id) else "")}
 
-    def _rule_in(self, ask: dict, rows: list) -> tuple[Optional[dict], str]:
+    @staticmethod
+    def _as_passed_on(ask: dict, forward: Optional[dict]) -> dict:
+        """The ask with the hash the signed forward carries, so words changed since then read as changed."""
+        return {**ask, "preview_sha256": forward["preview_sha256"]} if (forward or {}).get("preview_sha256") else ask
+
+    def _rule_in(self, ask: dict, forward: dict, rows: list) -> tuple[Optional[dict], str]:
         """(the standing approval this ask proposes or None, why it can't be turned on). Read from what he was shown."""
+        if not approvals.signed(forward, approvals.load_key(self.ledger)) or (ask.get("preview_sha256") or "") != forward.get("preview_sha256"):
+            return None, "The text of this ask isn't the one he was shown, so his yes doesn't count for it. File it again."
         what = approvals.shown(self.ledger, ask) if ask.get("preview_sha256") else {"command": "", "problem": ""}
         if what["problem"]:
             return None, f"This ask can't be decided: {what['problem']}."
@@ -744,6 +757,7 @@ class Desk:
         ask = st.get("ask")
         if not ask or st["answer"] or st["refused"] or (st["verdict"] or {}).get("verdict", "forward") != "forward":
             return f"There is no waiting ask {ask_id}."
+        ask = self._as_passed_on(ask, st["verdict"])
         what = self._what_he_sees(ask) if ask.get("preview_sha256") else {"text": "(no exact command came with it)", "problem": ""}
         return (f"{ask_id} from {ask.get('from')} ({ask.get('class')}), to {ask.get('target')}: {ask.get('title')}\n"
                 f"This is exactly what it covers:\n{what['text']}\n" + (f"Problem: {what['problem']}.\n" if what["problem"] else "")

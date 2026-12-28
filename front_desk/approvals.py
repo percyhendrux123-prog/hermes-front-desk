@@ -93,8 +93,10 @@ def append(row: dict, path: Path = LEDGER) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     row = dict(row)
     preview = row.pop("preview", None)
-    if row.get("row") == "ask" and preview:
-        write_preview(path, row["ask_id"], preview)
+    if row.get("row") == "ask":
+        if preview:
+            write_preview(path, row["ask_id"], preview)
+        sign(row, load_key(path, create=True))  # a standing approval looks at who asked, so that can't be a loose claim
     line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
     with _locked(path) as fd:
         os.write(fd, line.encode("utf-8"))
@@ -133,6 +135,17 @@ def one_at_a_time(ledger: Path):
 def was_used(ledger: Path, ask_id: str) -> bool:
     """Did Gatekeeper already let this ask's send through? It leaves a marker beside the ledger."""
     return bool(ASK_ID.match(str(ask_id))) and os.path.lexists(Path(str(ledger) + ".used") / ask_id)
+
+
+def last_use(ledger: Path, row: dict) -> float:
+    """When this approval went, or when it was given while it is still waiting to go."""
+    given = float(row.get("t") or 0)
+    if not ASK_ID.match(str(row.get("ask_id"))):
+        return given
+    try:
+        return max(given, os.lstat(Path(str(ledger) + ".used") / row["ask_id"]).st_mtime)
+    except OSError:
+        return given
 
 
 def _preview_path(ledger: Path, ask_id: str) -> Path:
@@ -451,7 +464,7 @@ def make_verdict(st: dict, verdict: str, *, by: str, now: float, gate_rule: str 
         "until": _clip(until, 80) or ("one execution" if verdict in ("approve", "standing") else ""),
         "owner_item": owner_item if verdict == "forward" else ask.get("owner_item"),
         "note": _clip(note, 300),
-        # what gatekeeper needs, inside the signed row (the ask row itself is unsigned).
+        # what gatekeeper needs, inside the verdict row; it does not read ask rows.
         "send_keys": [e for e in ask.get("evidence") or [] if str(e).startswith("send_key:")],
         "asker_task": ask.get("asker_task", ""), "asker_run": ask.get("asker_run", ""),
         "self_approved": verdict == "approve" and ask.get("from") == by,

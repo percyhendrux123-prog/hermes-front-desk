@@ -248,7 +248,7 @@ def day(n):
 
 def rule(**over):
     return {"standing": "S-1", "name": "Weekly report to the community", "class": "send", "from": ["helper"], "per_day": 1, "max_chars": 200,
-            "command": ["hermes", "send", "--to", "telegram:-100", "--file", "<file>"], "ends": day(90),
+            "command": ["hermes", "send", "--to", "telegram:-100", "--file", "<file>"], "folder": "/srv/reports", "ends": day(90),
             "his_words": "send the weekly update once it is reviewed", "said_on": day(-1), **over}
 
 
@@ -261,6 +261,7 @@ class ApprovedInAdvance(AskCase):
         self.send = f"hermes send --to telegram:-100 --file {self.report}"
 
     def turn_on(self, answer="yes", **over):
+        over.setdefault("folder", str(self.tmp))
         aid = self.ask(preview=json.dumps(rule(**over)), evidence=[], card="", title="Standing approval", **{"class": "rules"})
         res = self.desk.verdict(aid, "forward", by="default", owner_item=7)
         self.assertTrue(res["ok"], res)
@@ -295,7 +296,7 @@ class ApprovedInAdvance(AskCase):
     def test_his_yes_carries_the_whole_rule_signed(self):
         self.turn_on()
         row = next(r for r in self.rows() if r["row"] == "owner_answer")
-        self.assertEqual(row["standing"], rule())
+        self.assertEqual(row["standing"], rule(folder=str(self.tmp)))
         self.assertEqual(len(row["standing_sha256"]), 64)
 
     def test_what_does_not_fit_goes_the_ordinary_way(self):
@@ -367,7 +368,7 @@ class ApprovedInAdvance(AskCase):
         rid = self.turn_on()
         rows = self.rows()
         good = next(r for r in rows if r["row"] == "owner_answer" and r["ask_id"] == rid)
-        wide = {**rule(), "per_day": 50}
+        wide = {**rule(folder=str(self.tmp)), "per_day": 50}
         for bad in ({**good, "standing": wide}, {k: v for k, v in good.items() if k != "sig"}, {**good, "by": "default"}, {**good, "sig": "0" * 64}):
             self.ledger.write_text("".join(json.dumps(bad if r is good else r) + "\n" for r in rows))
             self.assertEqual(self.desk.standing_rules(), [])
@@ -447,7 +448,7 @@ class TurnedOnThroughTheRealWiring(Talk):
         body = Path(self.ledger).parent / "report.txt"
         body.write_text("shipped")
         today = datetime.now().date()
-        r = {**rule(), "ends": (today + timedelta(days=30)).isoformat(), "said_on": today.isoformat()}
+        r = {**rule(folder=str(body.parent)), "ends": (today + timedelta(days=30)).isoformat(), "said_on": today.isoformat()}
         aid = self.forwarded(p, **{"class": "rules"}, preview=json.dumps(r))
         self.typed(ctx, f"yes {aid}")
         self.assertIn("S-1 is on", self.answer(p, aid)["message"])

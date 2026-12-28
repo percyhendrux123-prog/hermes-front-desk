@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+if "/." in os.path.realpath(tempfile.gettempdir()):  # a standing approval never takes files from a hidden folder
+    os.environ["TMPDIR"], tempfile.tempdir = "/tmp", None
+
 from front_desk import settings as settings_mod  # noqa: E402
 
 try:
@@ -71,7 +74,7 @@ class DeskCase(unittest.TestCase):
     full_presence = False
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="fd-test-", dir=os.environ.get("TMPDIR") or tempfile.gettempdir()))
+        self.tmp = Path(tempfile.mkdtemp(prefix="fd-test-", dir=os.environ.get("TMPDIR") or tempfile.gettempdir())).resolve()
         self.clock = Clock(at(14))
         self.sent = Recorder()
         self.cfg = base_settings()

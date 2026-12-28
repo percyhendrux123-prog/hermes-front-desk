@@ -1,7 +1,7 @@
 """Standing approvals: kinds of work the owner said yes to in advance.
 
-Each is one short rule: a command word for word (only the message may differ), who may use it, how often, until
-when, and the words and day he approved it with. He turns one on by answering ``yes ASK-...`` to an ask that shows
+Each is one short rule: a command word for word (only the message may differ, and a file only from one folder it
+names), who may use it, how often, until when, and the words and day he approved it with. He turns one on by answering ``yes ASK-...`` to an ask that shows
 him the rule, and off with ``no ASK-...``. The rule itself lives in his signed answer row in the ledger, with its
 hash, so there is no list file an agent could edit.
 
@@ -21,10 +21,11 @@ from typing import Any, Iterable, Optional
 CLASSES = ("send", "spin")
 TEXT, FILE = "<text>", "<file>"
 REQUIRED = {"standing", "name", "class", "command", "from", "per_day", "max_chars", "ends", "his_words", "said_on"}
-OPTIONAL = {"hours", "review", "media"}
+OPTIONAL = {"hours", "review", "media", "folder"}
 LONGEST_DAYS = 366
 # A slot is only ever the message: after one of these options, or as the last word.
 MESSAGE_FLAGS = {"--text", "--body", "--message", "-m", "--caption", "--subject", "-s", "--file", "-f", "--body-file"}
+TEXT_TYPES, MEDIA_TYPES = {".txt", ".md"}, {".png", ".jpg", ".jpeg", ".heic", ".gif", ".webp", ".mp4", ".mov", ".m4a", ".mp3", ".wav", ".pdf"}
 BARE = {"--json", "--quiet", "-q"}  # options that take no value, so a last word after one is still the message
 # Programs that would run what the slot holds.
 RUNNERS = re.compile(r"(?:.*/)?(?:(?:ba|z|k|da|fi|c|tc)?sh|env|eval|exec|xargs|ssh|sudo|osascript|node|deno|bun|ruby|perl|php|make|"
@@ -56,6 +57,12 @@ def _line(v: Any, what: str, longest: int) -> str:
     return v
 
 
+def _one_folder(v: Any) -> bool:
+    """One full path, no hidden part, and not the home folder or anything above it: those hold keys and logins."""
+    return isinstance(v, str) and bool(re.fullmatch(_PATH, v)) and os.path.normpath(v) == v and "/." not in v \
+        and not (os.path.realpath(os.path.expanduser("~")) + "/").startswith(os.path.realpath(v) + "/")
+
+
 def check(rule: dict, now: float) -> dict:
     """The rule itself when every part is there and narrow enough, else AskError with the reason."""
     if set(rule) - REQUIRED - OPTIONAL or REQUIRED - set(rule):
@@ -78,6 +85,8 @@ def check(rule: dict, now: float) -> dict:
             raise AskError("standing approval: the only open words are <text> and <file>")
     if RUNNERS.fullmatch(words[0]) and {TEXT, FILE} & set(words):
         raise AskError("standing approval: a program that runs what it is given can't have an open word")
+    if "folder" in rule and not _one_folder(rule["folder"]) or FILE in words and "folder" not in rule:
+        raise AskError("standing approval: folder is the full path of the one folder its files come from, not your home folder or a hidden one")
     who = rule["from"]
     if not isinstance(who, list) or not 1 <= len(who) <= 10 or not all(isinstance(p, str) and re.fullmatch(r"[a-z0-9_-]{1,60}", p) for p in who):
         raise AskError("standing approval: from lists the profiles that may use it")
@@ -135,7 +144,8 @@ def describe(rule: dict) -> str:
     return (f"Standing approval {rule['standing']}: {rule['name']}\n"
             f"It lets this {what} go without asking you each time, word for word.{open_words}\n"
             f"> {' '.join(w if w in (TEXT, FILE) else shlex.quote(w) for w in rule['command'])}\n"
-            f"Who may use it: {', '.join(rule['from'])}\n"
+            + (f"Files only from: {rule['folder']}\n" if "folder" in rule else "")
+            + f"Who may use it: {', '.join(rule['from'])}\n"
             f"Limits: {limits(rule)}\n"
             f"Your words it rests on ({_date(rule['said_on'])}):\n> {rule['his_words']}")
 
@@ -175,9 +185,26 @@ def fills(rule: dict, command: str) -> Optional[list]:
     return out
 
 
+def _file_problem(rule: dict, path: str, text: Optional[str]) -> str:
+    """Empty when this file may go on the rule: an ordinary kind, itself (no link) in the folder the owner named."""
+    folder = rule.get("folder")
+    if not folder:
+        return "it reads a file, and the rule names no folder"
+    try:
+        real = os.path.realpath(path) == path and os.stat(path).st_nlink == 1
+    except OSError:
+        real = False
+    if not real or not path.startswith(folder + "/") or "/." in path:
+        return f"the file isn't in {folder}, or a link is in the way"
+    kind = os.path.splitext(path)[1].lower()
+    if text is None and not rule.get("media"):
+        return "the message isn't text"
+    return "" if kind in (MEDIA_TYPES if text is None else TEXT_TYPES) else f"a file like {os.path.basename(path)[-40:]} isn't one of the kinds it covers"
+
+
 def misfit(rule: dict, ask: dict, what: dict, *, now: datetime, used: int, reviewed: Any) -> str:
     """Empty when this ask fits the rule, else what doesn't fit. ``what`` is approvals.shown(); ``used`` is how many went
-    on this rule in the last 24 hours; ``reviewed(sha256)`` says whether a finished review names that text."""
+    on this rule in the last 24 hours or still may; ``reviewed(sha256)`` says whether a finished review names that text."""
     if ask.get("class") != rule["class"] or what["problem"]:
         return what["problem"] or "another kind of work"
     got = fills(rule, what["command"])
@@ -194,11 +221,14 @@ def misfit(rule: dict, ask: dict, what: dict, *, now: datetime, used: int, revie
     if set(what["files"]) - {v[6:-1] if v.startswith("$(cat ") else v for _, v in got}:
         return "it names another file"
     total = 0
-    for _, value in got:
-        path = value[6:-1] if value.startswith("$(cat ") else value if value in what["files"] else None
+    for want, value in got:
+        path = value[6:-1] if value.startswith("$(cat ") else value if want == FILE or value in what["files"] else None
+        if path and path not in what["files"]:
+            return "it names a file the desk didn't read"
         text = what["bodies"].get(path) if path else value
-        if text is None and not rule.get("media"):
-            return "the message isn't text"
+        why = _file_problem(rule, path, text) if path else ""
+        if why:
+            return why
         total += len(text or "")
         if rule.get("review") and not reviewed(what["files"][path] if path else hashlib.sha256(value.encode()).hexdigest()):
             return "no finished review names this exact text"
