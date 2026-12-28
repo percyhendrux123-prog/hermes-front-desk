@@ -205,6 +205,14 @@ class LedgerTrouble(AskCase):
         with mock.patch.object(approvals, "MAX_LEDGER", 10):
             self.assertIn("too large", self.desk.verdict(aid, "refuse", by="default", gate_rule="x")["error"])
 
+    def test_an_older_script_cannot_lose_the_owners_item(self):
+        """A script that calls the library itself, with the field named after the owner."""
+        row = approvals.make_ask({"class": "send", "target": "x", "title": "y", "morgan_item": 3}, from_profile="helper", now=self.clock())
+        self.assertEqual(row["owner_item"], 3)
+        approvals.append(row, self.ledger)
+        self.desk.poll_asks()
+        self.assertIn("boss's list", self.desk.verdict(row["ask_id"], "approve", by="default", gate_rule="x")["error"])
+
     def test_an_existing_ledger_folder_is_kept(self):
         home = Path(tempfile.mkdtemp())
         self.assertEqual(approvals.default_ledger(home), home / "approvals" / "approvals.jsonl")

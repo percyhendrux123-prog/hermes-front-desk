@@ -269,6 +269,7 @@ def state(rows: Iterable[dict], ask_id: str) -> dict:
 
 def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: str = "",
              asker_run: str = "") -> dict:
+    args = owner_fields(args)  # a script may still say <name>_item; dropping it would hide an owner-only ask
     cls = str(args.get("class") or args.get("ask_class") or "").strip().lower()
     if cls not in CLASSES:
         raise AskError(f"class must be one of {', '.join(CLASSES)}")
