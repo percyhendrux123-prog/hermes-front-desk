@@ -232,7 +232,8 @@ HELP = """I didn't change anything. Try one of these:
 /notify yes                (saves the rule it just offered)
 /notify forget rule 1
 /notify answered Dana Reyes
-/notify show ASK-1a2b3c4d   (exactly what a waiting ask covers)"""
+/notify show ASK-1a2b3c4d   (exactly what a waiting ask covers)
+/notify standing                  (what may go without asking you)"""
 
 
 # -- corrections: "that could have waited, <why>" -------------------------------------------

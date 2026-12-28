@@ -146,6 +146,9 @@ class Plugin:
         self.words = _proof.Words()
         self.desk.his_answer = lambda ask_id, since: self.words.answer(ask_id, since, time.time())
         self.desk.his_reply = lambda number, since: self.words.reply(number, since, time.time())
+        self.desk.decides = lambda: _profile() == self.orchestrator
+        self._turns: dict = {}  # per turn: his message as the last model request had it, to see what he added since
+        self._noes: deque = deque(maxlen=100)  # his refusals not in the ledger yet
         self._pump_lock = threading.Lock()
         self._last_pump = 0.0
         self._probed = False
@@ -166,36 +169,87 @@ class Plugin:
         client = read() if callable(read) else None
         return isinstance(client, dict) and bool(client.get("name"))
 
-    def _person_typed(self, key: str, surface: str, message: str, viewers: Optional[list]) -> None:
-        """A person's own message in a local session makes the verdict ticket for that session."""
-        if surface not in LOCAL_SURFACES or not message.strip() or message.lstrip().startswith(MARKER):
-            return
+    def _person_typed(self, key: str, surface: str, message: str, viewers: Optional[list]) -> bool:
+        """A person's own message in a local session makes the verdict ticket for that session. True when it was his."""
+        if surface not in LOCAL_SURFACES or message.lstrip().startswith(MARKER):
+            return False
         try:
             if not self._sent_by_a_client():
-                return
+                return False
             fork = getattr(self.ctx, "fork_origin", None)
             if callable(fork) and fork():
-                return
+                return False
             read = getattr(self.ctx, "session_source", None)
             source = str(read() or "") if callable(read) else ""
         except Exception:
-            return
+            return False
         if _workerguard.kanban_env():
-            return
+            return False
         now = time.time()
-        if self.tickets.person_typed(key, now, viewers=viewers, source=source):
-            self.words.add(message, now)
+        if not message.strip():  # a picture or a recording with no words: he said something, and nobody here can read it
+            self.words.add("", now)
+            return True
+        if not self.tickets.person_typed(key, now, viewers=viewers, source=source):
+            # Not proven to be him. That is not enough for a yes, but it is for a no and for "something else was said".
+            noes = set(self.words.decided(message).values()) == {"refuse"}
+            self.words.add(message if noes else "", now)
+            if noes:
+                self._record_refusals(key, message, now)
+            return True
+        self.words.add(message, now)
+        self._record_refusals(key, message, now)
+        return True
 
     def _phone_typed(self, source: Any, event: Any) -> None:
         """The same for his phone chat, from the message as the chat service delivered it. A turn in that chat proves
         nothing: a goal, a loop or a plugin can start one there."""
         key = (phone_target(self.settings()) or {}).get("session_key") or ""
-        text = str(getattr(event, "text", "") or "")
-        if not text.strip() or text.lstrip().startswith(MARKER) or not _proof.his_phone(key, source, event):
+        if not _proof.his_phone(key, source, event):
             return
-        now = time.time()
-        if self.tickets.person_typed(key, now, viewers=None, phone=True):
+        text, now = str(getattr(event, "text", "") or ""), time.time()
+        why = _proof.not_his_words(event)
+        if text.lstrip().startswith(MARKER) or why:
+            self.words.add("", now)  # not an answer, but he did say something, so an earlier yes stops counting
+            if not text.strip() or why == "passed on from someone else" or text.lstrip().startswith(MARKER):
+                return
+            text = ""
+        if self.tickets.person_typed(key, now, viewers=None, phone=True) and text:
             self.words.add(text, now)
+            self._record_refusals(key, text, now)
+
+    def _record_refusals(self, key: str, message: str, now: float) -> None:
+        """His no is written down here and now, with no agent in between: it may be taking back a yes that is about to be used."""
+        if _profile() != self.orchestrator:
+            return
+        for ask_id, decision in self.words.decided(message).items():
+            if decision != "refuse":
+                continue
+            self._noes.append((ask_id, self.tickets.record(key, now)))
+        self._write_noes()
+
+    def _write_noes(self) -> None:
+        """Write down every no that isn't yet. One the ledger couldn't take stays, and the next pass tries again."""
+        for _ in range(len(self._noes)):
+            try:
+                ask_id, proof = self._noes.popleft()
+            except IndexError:
+                return
+            try:
+                res = self.desk.verdict(ask_id, "owner_answer", by=_profile(), proof=proof)
+                again = not res["ok"] and any(w in res["error"] for w in ("busy", "read"))
+            except Exception:
+                log.warning("front-desk: his no to %s isn't written down yet", ask_id, exc_info=True)
+                again = True
+            if again:
+                self._noes.append((ask_id, proof))
+
+    def _answer_note(self, message: str) -> str:
+        """One line for the orchestrator's turn when he has just answered, so the answer is acted on at once."""
+        out = []
+        for ask_id, decision in self.words.decided(message).items():
+            out.append(f"His no to {ask_id} is written down; nothing goes on it." if decision == "refuse" else
+                       f"He sent yes to {ask_id}. Record it now: front_desk_verdict(ask_id='{ask_id}', verdict='owner_answer'). The desk checks it.")
+        return "\n".join(out)
 
     @staticmethod
     def _boss_names(ctx) -> tuple:
@@ -240,6 +294,7 @@ class Plugin:
 
         def run():
             try:
+                self._write_noes()
                 self.drain_inbound()
                 self.desk.pump()
             except Exception:
@@ -326,9 +381,12 @@ class Plugin:
                                 viewers=viewers, automated=automated)
             self.kick()
             live = self.desk.live_session() or {}
-            if automated or not key or live.get("session_key") != key:
+            phone = (phone_target(self.settings()) or {}).get("session_key")
+            if automated or not key or key not in (live.get("session_key"), phone):
                 return None
-            text = self.desk.context_for_turn()
+            text = self._answer_note(str(kw.get("user_message") or ""))
+            if key == live.get("session_key"):
+                text = "\n".join(t for t in (text, self.desk.context_for_turn()) if t)
             return {"context": text} if text else None
         except Exception:
             log.warning("front-desk: pre_llm_call failed open", exc_info=True)
@@ -343,6 +401,32 @@ class Plugin:
                 self._person_typed(key, surface, str(kw.get("text") or ""), self._viewers())
         except Exception:
             log.warning("front-desk: steer observer failed", exc_info=True)
+
+    def on_model_request(self, **kw: Any) -> None:
+        """What he types while the model is thinking replaces that request (``busy_input_mode: interrupt``) and reaches
+        neither hook above. The next request of the same turn carries it, so it is read there."""
+        try:
+            turn, said = (kw.get("session_id"), kw.get("turn_id")), kw.get("user_message")
+            rows = [str(r.get("content") or "") for r in kw.get("conversation_history") or () if isinstance(r, dict) and r.get("role") == "user"
+                    and str(r.get("api_content") or "").startswith("[Context from the interrupted assistant response]")]
+            before = self._turns.pop(turn, None)
+            self._turns[turn] = (said if isinstance(said, str) else "", len(rows))
+            while len(self._turns) > 50:
+                self._turns.pop(next(iter(self._turns)))
+            if before is None or (self._turns[turn][0] == before[0] and len(rows) <= before[1]):
+                return
+            key, surface = self._session()
+            surface = surface or str(kw.get("platform") or "")
+            if surface not in LOCAL_SURFACES or self._automated(surface):
+                return  # a phone message was already seen on its way in
+            grown = self._turns[turn][0]
+            added = grown[len(before[0]):].split("User correction during the turn: ", 1)[-1] if grown.startswith(before[0]) and grown != before[0] \
+                else rows[-1] if rows else ""
+            for part in added.split("[Additional user correction]"):
+                if not self._person_typed(key, surface, part.strip(), self._viewers()):
+                    self.words.add("", time.time())  # somebody said something; an earlier yes stops counting
+        except Exception:
+            log.warning("front-desk: model request observer failed", exc_info=True)
 
     def on_kanban_event(self, **kw: Any) -> None:
         self.kick(force=True)
@@ -482,6 +566,8 @@ class Plugin:
             if not phone or kw.get("session_key") != phone:
                 return ("/notify works at the computer or in your own chat, the one set as phone.session_key in the settings "
                         "file. Nothing changed.")
+        if text.lower() == "standing":
+            return self.desk.standing_report()
         m = notify_cmd.SHOW_ASK.match(text)
         if m:
             return self.desk.ask_for_his_eyes("ASK-" + m.group(1).lower())
@@ -552,7 +638,7 @@ ESCALATE_SCHEMA = {
                   "description": "approval_ask only: the class of the action."},
         "target": {"type": "string", "description": "approval_ask only: who or what it touches (screen names)."},
         "preview": {"type": "string", "description": ("approval_ask only: the exact text or command, and nothing else. The "
-                                                      "approver reads it. Kept in a private file until decided. No secrets.")},
+                                                      "approver reads it. Name files by their full path. Kept in a private file until decided. No secrets.")},
         "evidence": {"type": "array", "items": {"type": "string"},
                      "description": "approval_ask only: proof pointers (card comment, file path, test id)."},
         "card": {"type": "string", "description": "approval_ask only: your card id, so the verdict lands there."},
@@ -571,7 +657,9 @@ VERDICT_SCHEMA = {
     "description": ("The orchestrator's one verdict on an approval ask (ASK-...), inside your approval rules. "
                     "'approve' or 'refuse' with the rule it rests on; 'forward' for the boss's list (give "
                     "owner_item); 'owner_answer' once he has answered a forward: he sends 'yes ASK-...' or 'no ASK-...' by "
-                    "itself, and the desk reads his decision from that message, not from you. Every "
+                    "itself, and the desk reads his decision from that message, not from you. A no is final, and he can say it "
+                    "after a yes; you can refuse after your own approve too. An ask that fits one of his standing approvals is "
+                    "let through before it reaches you. Every "
                     "verdict is a signed row in the approvals ledger and a comment on the asker's card. "
                     "Never approve your own ask."),
     "parameters": {"type": "object", "properties": {
@@ -692,6 +780,7 @@ def register(ctx: Any) -> None:
     ctx.register_hook("on_kanban_dispatch_tick", p.on_tick)
     ctx.register_hook("pre_gateway_dispatch", p.on_gateway_message)
     ctx.register_hook("on_steer_drained", p.on_steer)
+    ctx.register_hook("pre_api_request", p.on_model_request)
     ctx.register_tool(name="front_desk_escalate", toolset="front_desk", schema=ESCALATE_SCHEMA, handler=p.tool_escalate)
     ctx.register_tool(name="front_desk_triage", toolset="front_desk", schema=TRIAGE_SCHEMA, handler=p.tool_triage)
     ctx.register_tool(name="front_desk_status", toolset="front_desk", schema=STATUS_SCHEMA, handler=p.tool_status)

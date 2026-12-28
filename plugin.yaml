@@ -26,6 +26,7 @@ provides_hooks:
   - on_kanban_dispatch_tick
   - pre_gateway_dispatch
   - on_steer_drained
+  - pre_api_request
 provides_tools:
   - front_desk_escalate
   - front_desk_triage

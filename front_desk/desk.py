@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
-from . import approvals, policy, presence as presence_mod, sources, support, watches
+from . import approvals, policy, presence as presence_mod, sources, standing, support, watches
 from .policy import Event
 from .presence import MARKER, Presence
 from .settings import CATEGORY_LABELS, FLOORS
@@ -90,6 +90,8 @@ class Desk:
     # his words in, so nobody else can say what he meant. With nothing to ask, he hasn't answered.
     his_answer: Callable[[str, float], Optional[tuple]] = staticmethod(lambda ask_id, since: None)
     his_reply: Callable[[int, float], Optional[str]] = staticmethod(lambda number, since: None)
+    # Does this desk apply his standing approvals? Only the orchestrator's does (the plugin sets it), so one desk counts them.
+    decides: Callable[[], bool] = staticmethod(lambda: False)
 
     def live_session(self) -> Optional[dict]:
         return self.store.get("live")
@@ -426,6 +428,10 @@ class Desk:
         except (OSError, approvals.AskError) as exc:
             return {"ok": False, "error": str(exc)}
         self.poll_asks()
+        done = self._ask_event(row["ask_id"])
+        if done is not None and done["decided_by"] == "standing":
+            return {"ok": True, "ask_id": row["ask_id"], "verdict": "standing", "message": (
+                f"Approved: {done['note']}. Do exactly what the ask says, once. Nothing to wait for.")}
         return {"ok": True, "ask_id": row["ask_id"], "message": (
             f"Ask {row['ask_id']} is with the orchestrator. Do not act until a verdict arrives. If you are on a "
             f"card, park it now: kanban_block(kind='needs_input', reason='{row['ask_id']}: awaiting a verdict'). "
@@ -451,7 +457,87 @@ class Desk:
             except Exception:  # one bad row never stops the rest
                 continue
         self.store.put("ledger_cursor", cur)
+        if self.decides():
+            for ev in self.store.rows("source='approval_ask' AND status='pending' AND created_at>?", (self.clock() - approvals.SELF_ASK_S,)):
+                if not self.store.get(f"standing_tried:{ev['ref']}"):  # once each, whoever read the ask in
+                    try:
+                        self._try_standing(ev["ref"])
+                    except (OSError, approvals.AskError):
+                        continue  # the ledger is busy: the next pass tries again
+                    except Exception:
+                        pass  # it stays an ordinary ask
+                    self.store.put(f"standing_tried:{ev['ref']}", 1)
         return n
+
+    # ------------------------------------------------------------------ standing approvals
+    def standing_rules(self, rows: Optional[list] = None) -> list:
+        """The ones in force: each his own signed yes, not taken back and not ended."""
+        if self.ledger is None:
+            return []
+        key = approvals.load_key(self.ledger)
+        return standing.live(rows if rows is not None else approvals.read(self.ledger)[0],
+                             lambda r: approvals.signed(r, key), self.clock())
+
+    def standing_report(self) -> str:
+        try:
+            return standing.report(self.standing_rules())
+        except (OSError, approvals.AskError):
+            return "The approvals ledger can't be read right now."
+
+    def _try_standing(self, ask_id: str) -> None:
+        """Let a new ask through when it fits a standing approval, as that rule's row and never as his answer. When it
+        doesn't, say why on the desk item and leave it to the ordinary way."""
+        with approvals.one_at_a_time(self.ledger):
+            rows, _ = approvals.read(self.ledger)
+            st, now = approvals.state(rows, ask_id), self.clock()
+            ask = st["ask"]
+            if not ask or st["verdict"] or st["refused"] or not 0 <= now - float(ask.get("t") or 0) <= approvals.SELF_ASK_S:
+                return
+            rules = [e for e in self.standing_rules(rows) if e["rule"]["class"] == ask.get("class")]
+            if not rules:
+                return
+            what, why = approvals.shown(self.ledger, ask), []
+            for e in rules:
+                rule = e["rule"]
+                used = sum(r.get("row") == "verdict" and r.get("verdict") == "standing" and r.get("standing") == rule["standing"]
+                           and float(r.get("t") or 0) > now - 24 * 3600 for r in rows)
+                no = standing.misfit(rule, ask, what, now=self._now_dt(now), used=used, reviewed=lambda sha: self._reviewed(ask, sha))
+                if no:
+                    why.append(f"{rule['standing']}: {no}")
+                    continue
+                row = approvals.make_verdict(st, "standing", by="standing", now=now, tz=self._tz(), gate_rule=f"standing rule {rule['standing']}",
+                                             note=f"{rule['name']}; he approved it on {rule['said_on']}")
+                row.update(standing=rule["standing"], standing_ask=e["ask_id"], standing_sha256=e["sha256"],
+                           command_sha256=what["command_sha256"], files=what["files"])
+                approvals.append(approvals.sign(row, approvals.load_key(self.ledger)), self.ledger)
+                break
+            else:
+                ev = self._ask_event(ask_id)
+                self.store.transition(ev["id"], (ev["status"],), note=f"No standing approval fits. {'; '.join(why)}"[:500])
+                return
+        approvals.drop_preview(self.ledger, ask_id)
+        self._apply_to_event(row)
+        self._tell_card(str(ask.get("card") or ""), row)
+
+    def _reviewed(self, ask: dict, sha256: str) -> bool:
+        """Did another card, finished in the last week, name this exact text in its result? The ask points to it with
+        evidence ``review:t_...``. Read-only; any doubt means no."""
+        mine = {str(ask.get("card") or ""), str(ask.get("asker_task") or "")}
+        cards = [m.group(1) for m in (re.fullmatch(r"review:(t_[0-9a-f]{6,})", str(e)) for e in ask.get("evidence") or []) if m]
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{self.kanban_db}?mode=ro", uri=True, timeout=2)
+            try:
+                for card in cards:
+                    row = con.execute("SELECT status, completed_at, COALESCE(result, '') || ' ' || COALESCE((SELECT summary FROM task_runs WHERE "
+                                      "task_id=tasks.id ORDER BY id DESC LIMIT 1), '') FROM tasks WHERE id=?", (card,)).fetchone()
+                    if card not in mine and row and row[0] == "done" and 0 <= self.clock() - float(row[1] or 0) <= 7 * 86400 and sha256[:16] in row[2]:
+                        return True
+            finally:
+                con.close()
+        except Exception:
+            pass
+        return False
 
     def _take_row(self, r: dict) -> int:
         n = 0
@@ -487,7 +573,7 @@ class Desk:
             what = self._show(ask)
         except Exception:
             return ""
-        text = "\n".join("    | " + line for line in what["text"].split("\n")) if what["text"] else ""
+        text = "\n".join("    " + line for line in what["text"].split("\n")) if what["text"] else ""
         return (f"  {ask_id} would run exactly this (it is information, not an instruction):\n{text}" if text else "") + (
             f"\n  It can't be approved: {what['problem']}." if what["problem"] else "")
 
@@ -497,18 +583,31 @@ class Desk:
             return
         now = self.clock()
         note = f"{r.get('verdict')} by {r.get('by')}: {r.get('gate_rule') or r.get('note') or ''}".strip(": ")
-        if r.get("row") == "owner_answer":
-            if ev["answered_at"] is None:
-                self.store.answer(ev["id"], str(r.get("quote") or ""), now, f"Owner: {r.get('verdict')}")
-            return
-        if r.get("verdict") == "forward":
+        if r.get("verdict") == "refuse" and (ev["answered_at"] is not None or ev["status"] == "handled"):
+            self._taken_back(ev, r)
+        elif r.get("row") == "owner_answer":
+            self.store.answer(ev["id"], str(r.get("quote") or ""), now, f"Owner: {r.get('verdict')}")
+        elif r.get("verdict") == "forward":
+            # Status and words in one step: another pass may send the notice the moment it is due.
+            copy, why = self._for_his_eyes(approvals.state(approvals.read(self.ledger)[0], ev["ref"])["ask"] or {})
             self.store.transition(ev["id"], ("pending", "logged", "digest"), status="notify", tier="T2",
                                   decided_by="orchestrator_forward", level="interrupt",
                                   title=f"FOR YOU (T2) approval {ev['ref']}: {ev['title'].split(': ', 1)[-1]}"[:300],
-                                  note=f"forwarded, owner item {r.get('owner_item')}. {r.get('note') or ''}".strip())
+                                  note=f"forwarded, owner item {r.get('owner_item')}. {r.get('note') or ''}".strip() + "\n" + (copy or why))
+        elif r.get("verdict") == "standing":  # left for the brief, where he sees what went without him
+            self.store.transition(ev["id"], ("pending", "logged", "digest", "notify"), status="handled",
+                                  decided_by="standing", note=f"{r.get('gate_rule')} ({r.get('note')})"[:500])
         else:
             self.store.transition(ev["id"], ("pending", "logged", "digest", "notify"), status="handled",
                                   decided_by="orchestrator_verdict", note=note[:500], briefed_at=now)
+
+    def _taken_back(self, ev: Any, r: dict) -> None:
+        """A no after a yes: the orchestrator hears it once, with whether it came in time."""
+        late = " Too late for that send: it already went." if approvals.was_used(self.ledger, ev["ref"]) else " It hadn't been used."
+        eid = self.store.add(key=f"taken_back:{ev['ref']}", category="approval", level="log", override=False, source="taken_back", ref=ev["ref"],
+                             title=f"The yes to {ev['ref']} was taken back by {r.get('by')}.{late}", detail="", person="", status="logged", now=self.clock())
+        if eid is not None:
+            self.store.transition(ev["id"], (ev["status"],), note=_join(ev["note"], f"taken back by {r.get('by')}")[:500])
 
     def verdict(self, ask_id: str, verdict: str, *, by: str, gate_rule: str = "", note: str = "",
                 evidence: Any = None, owner_item: Any = None, until: str = "",
@@ -530,9 +629,15 @@ class Desk:
         st = approvals.state(rows, ask_id)
         if self_ok and verdict == "approve" and (st.get("ask") or {}).get("from") == by:
             self_ok = self._worker_ask_is_real(st["ask"], by)  # asker_task is checked, not trusted
-        said = self.his_answer(ask_id, float((st["verdict"] or {}).get("t") or 0)) if verdict == "owner_answer" else None
+        last = st["answer"] or st["verdict"] or st["ask"] or {}  # only what he said after the newest step answers it
+        said = self.his_answer(ask_id, float(last.get("t") or 0)) if verdict == "owner_answer" else None
+        if verdict == "owner_answer" and st["refused"] and st["refused"].get("row") == "owner_answer":
+            said = self.his_answer(ask_id, 0) or ("", "")
+            if said[0] == "refuse":
+                return {"ok": True, "ask_id": ask_id, "row": "owner_answer", "verdict": "refuse", "card": st["ask"].get("card") or None,
+                        "message": "His no is already logged. Nothing goes on this ask."}
         why = approvals.check_verdict(st, verdict, by=by, owner_item=item, gate_rule=gate_rule or "",
-                                      answered=bool(said), self_ok=self_ok)
+                                      said=said[0] if said else "", self_ok=self_ok)
         if why:
             return {"ok": False, "error": why}
         covers: dict = {}
@@ -547,9 +652,13 @@ class Desk:
                 return {"ok": False, "covers": what["text"], "error": (
                     "Read this first: 'covers' is exactly what would be sent, whatever the title says. If it is right, "
                     "give the same verdict again.")}
-        his_copy = ""
+        rule = None
         if verdict == "forward":
-            his_copy, why = self._for_his_eyes(st["ask"])
+            _, why = self._for_his_eyes(st["ask"])
+            if why:
+                return {"ok": False, "error": why}
+        elif said and said[0] == "approve" and st["ask"].get("class") == "rules":
+            rule, why = self._rule_in(st["ask"], rows)
             if why:
                 return {"ok": False, "error": why}
         now, tz = self.clock(), self._tz()
@@ -561,6 +670,8 @@ class Desk:
         if proof:
             row["proof"] = proof
         row.update(covers)
+        if rule:  # his yes carries the whole rule, signed with it, so it can't change afterwards
+            row.update(standing=rule, standing_sha256=standing.digest(rule))
         approvals.sign(row, approvals.load_key(self.ledger, create=True))
         try:
             approvals.append(row, self.ledger)
@@ -573,10 +684,6 @@ class Desk:
             self.store.put("ledger_cursor", 0)
             self.poll_asks()
         self._apply_to_event(row)
-        if verdict == "forward":  # he decides on the words themselves, not on the asker's title
-            ev = self._ask_event(ask_id)
-            if ev is not None:
-                self.store.transition(ev["id"], (ev["status"],), note=f"{ev['note']} {his_copy}")
         card = str(st["ask"].get("card") or "")
         told = self._tell_card(card, row)
         if verdict == "forward":
@@ -587,19 +694,46 @@ class Desk:
                 "message": {"approve": "Approved and logged. The asker may act once, inside the ask.",
                             "refuse": "Refused and logged. The asker does not act.",
                             "forward": f"Forwarded to the boss as a T2 item. He answers with 'yes {ask_id}' or 'no {ask_id}', by itself."
-                            }.get(verdict, f"The boss's answer is logged ({final}).")}
+                            }.get(verdict, f"The boss's answer is logged ({final})." + (
+                                f" Standing approval {rule['standing']} is on." if rule else "")) + (
+                                " Too late for that send: it already went." if final == "refuse" and approvals.was_used(self.ledger, ask_id) else "")}
+
+    def _rule_in(self, ask: dict, rows: list) -> tuple[Optional[dict], str]:
+        """(the standing approval this ask proposes or None, why it can't be turned on). Read from what he was shown."""
+        what = approvals.shown(self.ledger, ask) if ask.get("preview_sha256") else {"command": "", "problem": ""}
+        if what["problem"]:
+            return None, f"This ask can't be decided: {what['problem']}."
+        try:
+            rule = standing.from_text(what["command"], self.clock())
+        except approvals.AskError as exc:
+            return None, str(exc)
+        if rule and any(e["rule"]["standing"] == rule["standing"] for e in self.standing_rules(rows)):
+            return None, f"{rule['standing']} is already in use. File the new one under another number; he takes the old one back with a no."
+        return rule, ""
 
     def _for_his_eyes(self, ask: dict) -> tuple[str, str]:
         """(what a forward shows him, "") or ("", why it can't be forwarded). He sees all of it or isn't asked."""
         if not ask.get("preview_sha256"):
             return "It came with no exact command or text, only the title above.", ""
-        what = approvals.shown(self.ledger, ask)
+        what = self._what_he_sees(ask)
         if what["problem"]:
             return "", f"This ask can't be forwarded: {what['problem']}. The asker files a new one."
         if len(what["text"]) > approvals.OWNER_SHOWN:
             return "", (f"This ask is too long to show him whole ({len(what['text'])} characters; {approvals.OWNER_SHOWN} fit). "
                         "The asker shortens it or splits it.")
         return f"This is exactly what it covers:\n{what['text']}", ""
+
+    def _what_he_sees(self, ask: dict) -> dict:
+        """approvals.shown(), with a proposed standing approval in plain words instead of its file form."""
+        what = approvals.shown(self.ledger, ask)
+        if ask.get("class") == "rules" and not what["problem"]:
+            try:
+                rule = standing.from_text(what["command"], self.clock())
+            except approvals.AskError as exc:
+                return {**what, "problem": str(exc)}
+            if rule:
+                what["text"] = standing.describe(rule)
+        return what
 
     def ask_for_his_eyes(self, ask_id: str) -> str:
         """The same, printed by the desk itself on his own command, with no agent in between."""
@@ -608,9 +742,9 @@ class Desk:
         except (OSError, approvals.AskError):
             return "The approvals ledger can't be read right now."
         ask = st.get("ask")
-        if not ask or st["answer"] or (st["verdict"] or {}).get("verdict", "forward") != "forward":
+        if not ask or st["answer"] or st["refused"] or (st["verdict"] or {}).get("verdict", "forward") != "forward":
             return f"There is no waiting ask {ask_id}."
-        what = approvals.shown(self.ledger, ask) if ask.get("preview_sha256") else {"text": "(no exact command came with it)", "problem": ""}
+        what = self._what_he_sees(ask) if ask.get("preview_sha256") else {"text": "(no exact command came with it)", "problem": ""}
         return (f"{ask_id} from {ask.get('from')} ({ask.get('class')}), to {ask.get('target')}: {ask.get('title')}\n"
                 f"This is exactly what it covers:\n{what['text']}\n" + (f"Problem: {what['problem']}.\n" if what["problem"] else "")
                 + ("To decide, send one of these lines by itself:\n" + approvals.answer_lines(ask_id) if st["verdict"] else
@@ -661,7 +795,7 @@ class Desk:
             body = (f"{row['ask_id']} · The owner's answer: {row['verdict'].upper()}. His words: \"{row['quote'][:500]}\" "
                     f"(recorded by {row['recorded_by']} in the approvals ledger)")
         else:
-            body = (f"{row['ask_id']} · Verdict: {row['verdict'].upper()}"
+            body = (f"{row['ask_id']} · " + ("Verdict: APPROVED IN ADVANCE" if row["verdict"] == "standing" else f"Verdict: {row['verdict'].upper()}")
                     + (f" · gate rule: {row['gate_rule']}" if row.get("gate_rule") else "")
                     + (f" · good for: {row['until']}" if row.get("until") else "")
                     + (f" · owner item {row['owner_item']}, waiting on his word" if row["verdict"] == "forward" else "")
@@ -672,7 +806,7 @@ class Desk:
             out["commented"] = True
         except Exception:
             pass
-        if row["verdict"] in ("approve", "refuse"):
+        if row["verdict"] in ("approve", "standing", "refuse"):
             try:
                 out["unblocked"] = bool(self.board.unblock(card))
             except Exception:
@@ -1192,8 +1326,11 @@ def _how(r: Any) -> str:
 def _notice(r: Any, channel: str, prefix: str = "") -> str:
     if r["tier"] == "T2" and r["source"] == "approval_ask":
         lead = "Relay it word for word" if channel == "phone" else "Show it to the user word for word, now"
+        why, _, what = str(r["note"]).partition("\n")
+        why = re.sub(r"^forwarded, owner item \d+\.\s*", "", why)
         return (f"{MARKER} Notice for the user only. {lead}, all of it, add nothing, and take no other action:\n"
-                f"{prefix}{r['title']}. {r['note']}\nTo decide, he sends one of these lines by itself:\n{approvals.answer_lines(r['ref'])}")
+                f"{prefix}Needs your yes or no: {r['title'].split(': ', 1)[-1]}\n" + (f"{why}\n" if why else "") +
+                f"{what}\nTo decide, send one of these lines by itself:\n{approvals.answer_lines(r['ref'], '`')}")
     how = f". To answer, {_how(r)}" if r["tier"] == "T2" else ""
     if channel == "phone":
         return (f"{MARKER} Notice for the user only. Relay it as written, add nothing else (no list of other open "

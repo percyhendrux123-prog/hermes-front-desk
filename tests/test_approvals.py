@@ -120,7 +120,9 @@ class Verdicts(AskCase):
         self.assertFalse(self.desk.verdict("ASK-00000000", "approve", by="default", gate_rule="x")["ok"])
         self.assertEqual([r["row"] for r in self.rows()], ["ask"] * 4)   # nothing refused got a row
         self.assertTrue(self.desk.verdict(plain, "approve", by="default", gate_rule="v3")["ok"])
-        self.assertIn("already decided", self.desk.verdict(plain, "refuse", by="default", gate_rule="v3")["error"])
+        self.assertIn("already decided", self.desk.verdict(plain, "approve", by="default", gate_rule="v3")["error"])
+        self.assertTrue(self.desk.verdict(plain, "refuse", by="default", gate_rule="v3")["ok"])          # a yes can be taken back
+        self.assertIn("a no is final", self.desk.verdict(plain, "approve", by="default", gate_rule="v3")["error"])
 
     def test_forward_is_t2_and_closes_only_with_his_words(self):
         self.at_desk(minutes_ago=60)  # away: the forward goes to his phone chat

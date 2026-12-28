@@ -17,12 +17,16 @@ import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from . import standing
+from .standing import AskError
 
 
 def default_ledger(home: Optional[Path] = None) -> Path:
@@ -33,6 +37,7 @@ def default_ledger(home: Optional[Path] = None) -> Path:
 
 
 LEDGER = default_ledger()
+APPROVALS_CONTRACT = 2            # what the signed rows mean; Gatekeeper carries the same number, and the two run together only when equal
 KEY_NAME = "approvals.key"        # signing key next to the ledger; verdict rows are HMAC-signed
 CLASSES = ("send", "spend", "spin", "scrub", "rules")
 VERDICTS = ("approve", "refuse", "forward")
@@ -45,20 +50,21 @@ CLIP = 200
 LOCK_S = 5.0                     # a stuck writer never hangs the desk
 MAX_LEDGER = 64 * 1024 * 1024
 MAX_PREVIEW = 4000               # the approver has to be able to read all of it
+MAX_FILE = 4 * 1024 * 1024       # Gatekeeper binds no more than this either
 MAX_NAMED = 10                   # files one command may name
-_FILE = re.compile(r"""(?:\$\(cat\s+|(?:--file|--upload|--attachment|--attach|--body-file|-f|-a)[ =]|(?<=[\s=])@)["']?(/[A-Za-z0-9_./-]{1,1024})""")
+_LONG_FILE = ("--file", "--upload", "--attachment", "--attach", "--body-file")
+_CAT = re.compile(r"\$\([ \t]{0,8}(?:cat\b|<)([^)]{0,1100})\)")
+_MEDIA = re.compile(r"\bMEDIA:\S", re.I)  # Hermes attaches the file a message names this way
+_PLAIN = re.compile(r"/[A-Za-z0-9_./-]{1,1024}")
+_AT_FILE = {"gws", "curl"}         # programs that read @name as a file
 
 
 OWNER_SHOWN = 3000               # what fits in one phone message; he is never asked about more than he can read
 
 
-def answer_lines(ask_id: str) -> str:
-    """What the owner sends, by itself, to decide a forwarded ask."""
-    return f"yes {ask_id}\nno {ask_id}"
-
-
-class AskError(ValueError):
-    pass
+def answer_lines(ask_id: str, mark: str = "") -> str:
+    """What the owner sends, by itself, to decide a forwarded ask. ``mark`` = "`" makes each one tap-to-copy in a chat."""
+    return f"{mark}yes {ask_id}{mark}\n{mark}no {ask_id}{mark}"
 
 
 def new_ask_id() -> str:
@@ -90,6 +96,14 @@ def append(row: dict, path: Path = LEDGER) -> dict:
     if row.get("row") == "ask" and preview:
         write_preview(path, row["ask_id"], preview)
     line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with _locked(path) as fd:
+        os.write(fd, line.encode("utf-8"))
+    return row
+
+
+@contextmanager
+def _locked(path: Path):
+    """The file, open for appending, owner-only, held by this writer alone."""
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.fchmod(fd, 0o600)
@@ -103,12 +117,22 @@ def append(row: dict, path: Path = LEDGER) -> dict:
                     raise AskError("the approvals ledger is busy; nothing was recorded") from None
                 time.sleep(0.05)
         try:
-            os.write(fd, line.encode("utf-8"))
+            yield fd
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
-    return row
+
+
+def one_at_a_time(ledger: Path):
+    """Held while a standing approval is counted and used, so two processes can't both take the last one."""
+    Path(ledger).parent.mkdir(parents=True, exist_ok=True)
+    return _locked(Path(str(ledger) + ".standing"))
+
+
+def was_used(ledger: Path, ask_id: str) -> bool:
+    """Did Gatekeeper already let this ask's send through? It leaves a marker beside the ledger."""
+    return bool(ASK_ID.match(str(ask_id))) and os.path.lexists(Path(str(ledger) + ".used") / ask_id)
 
 
 def _preview_path(ledger: Path, ask_id: str) -> Path:
@@ -147,12 +171,43 @@ def visible(text: str) -> str:
     return "".join(c if c.isprintable() or c in "\n\t\u200d" else f"\\u{ord(c):04x}" for c in text)
 
 
+def quoted(text: str) -> str:
+    """Someone else's text with a mark on every line, so no line of it can pass for one of the desk's own."""
+    return "\n".join("> " + line for line in visible(text).split("\n"))
+
+
+def plain_path(name: str) -> bool:
+    return bool(_PLAIN.fullmatch(name)) and "/../" not in name + "/"
+
+
+def file_options(command: str, send: bool = True) -> list[str]:
+    """Every file the command says it reads, as written: an option, ``$(cat x)`` or ``@x``."""
+    try:
+        words = shlex.split(command)
+    except ValueError:  # plain text with an apostrophe
+        words = [w.strip("'\"") for w in command.split()]
+    out = [m.group(1).strip().strip("'\"") for m in _CAT.finditer(command)]
+    at = bool(words) and os.path.basename(words[0]) in _AT_FILE
+    for i, w in enumerate(words):
+        flag, eq, inline = w.partition("=")
+        value = inline if eq else words[i + 1] if i + 1 < len(words) else ""
+        if flag in ("-f", "-a") or len(flag) > 2 and flag.startswith("--") and any(f.startswith(flag) for f in _LONG_FILE):
+            out.append(value.removeprefix("@"))
+        elif send and re.fullmatch(r"-[fa]\S+", w):
+            out.append(w[2:])
+        else:
+            named = inline if eq else w
+            if named.startswith("@/") or at and named.startswith("@"):
+                out.append(named[1:])
+    return list(dict.fromkeys(out))
+
+
 def shown(ledger: Path, ask: dict) -> dict:
-    """What an ask really covers: {"text": for the approver to read, "command_sha256", "files", "problem"}.
+    """What an ask really covers: {"text": for the approver to read, "command", "command_sha256", "files", "bodies", "problem"}.
 
     The files a command reads its words from are shown and hashed too. Gatekeeper lets a send through only
     when the command and those files are, byte for byte, the ones read here."""
-    out = {"text": "", "command_sha256": "", "files": {}, "problem": ""}
+    out = {"text": "", "command": "", "command_sha256": "", "files": {}, "bodies": {}, "problem": ""}
     try:
         raw = read_regular(_preview_path(ledger, str(ask.get("ask_id"))), 4 * MAX_PREVIEW + 1)
         command = raw.decode("utf-8")
@@ -164,15 +219,25 @@ def shown(ledger: Path, ask: dict) -> dict:
         return out
     if len(command) > MAX_PREVIEW:
         out["problem"] = f"the command is over {MAX_PREVIEW} characters; put the message in a file"
-    parts = [visible(command)]
-    names = list(dict.fromkeys(_FILE.findall(command)))
+    parts = [quoted(command)]
+    names = file_options(command, ask.get("class") == "send")
     if len(names) > MAX_NAMED:
         out["problem"] = f"it names more than {MAX_NAMED} files"
     for name in names[:MAX_NAMED]:
+        if not plain_path(name):
+            if ask.get("class") == "send":
+                out["problem"] = (f"it reads a file by a name the desk can't follow ({_clip(visible(name), 80) or 'none given'}); "
+                                  "write the full path, letters, digits and _ . / - only")
+            elif name:  # for other work -f and -a often mean something else, so say it rather than refuse
+                parts.append(f"Not shown: {_clip(visible(name), 80)}, in case it is a file.")
+            continue
         try:
-            data = read_regular(name, 4 * 1024 * 1024 + 1)
+            data = read_regular(name, MAX_FILE + 1)
         except OSError:
             out["problem"] = f"it reads {name}, which can't be opened"
+            continue
+        if len(data) > MAX_FILE:
+            out["problem"] = f"{name} is over 4 MB"
             continue
         out["files"][name] = hashlib.sha256(data).hexdigest()
         try:
@@ -180,10 +245,15 @@ def shown(ledger: Path, ask: dict) -> dict:
             readable = "\0" not in body
         except ValueError:
             body, readable = "", False
+        out["bodies"][name] = body if readable else None
         if readable and len(body) > MAX_PREVIEW:
             out["problem"] = f"{name} is over {MAX_PREVIEW} characters"
-        parts.append(f"--- {name}:\n" + (visible(body[:MAX_PREVIEW]) if readable else f"(not text, {len(data)} bytes; open it before you decide)"))
+        parts.append(f"The file {name}:\n" + quoted(body[:MAX_PREVIEW]) if readable else
+                     f"The file {name} is not text ({len(data)} bytes); open it before you decide.")
+    if ask.get("class") == "send" and any(_MEDIA.search(t or "") for t in (command, *out["bodies"].values())):
+        out["problem"] = "its message attaches a file with MEDIA:, which isn't shown; use --file and the full path"
     out["text"] = "\n".join(parts)
+    out["command"] = command
     out["command_sha256"] = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
     return out
 
@@ -272,13 +342,20 @@ def read(path: Path = LEDGER, offset: int = 0) -> tuple[list[dict], int]:
     return out, offset + end + 1
 
 
+def signed(row: dict, key: Optional[bytes]) -> bool:
+    return bool(key) and isinstance(row.get("sig"), str) and hmac.compare_digest(row["sig"], signature(row, key))
+
+
 def state(rows: Iterable[dict], ask_id: str) -> dict:
-    """{'ask': row|None, 'verdict': row|None, 'answer': row|None} for one ask id."""
-    st: dict = {"ask": None, "verdict": None, "answer": None}
+    """{'ask', 'verdict', 'answer', 'refused'} for one ask id: the first row of each kind, or None. ``refused`` is
+    the first no from anybody. It is final, whatever came before or after it."""
+    st: dict = {"ask": None, "verdict": None, "answer": None, "refused": None}
     for r in rows:
         if r.get("ask_id") != ask_id:
             continue
         kind = r.get("row")
+        if kind in ("verdict", "owner_answer") and r.get("verdict") == "refuse" and st["refused"] is None:
+            st["refused"] = r
         if kind == "ask" and st["ask"] is None:
             st["ask"] = r
         elif kind == "verdict" and st["verdict"] is None:
@@ -308,6 +385,8 @@ def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: 
     if item is not None and item not in OWNER_ITEMS:
         raise AskError("owner_item must be 1-99")
     preview = str(args.get("preview") or "")
+    if cls == "rules":
+        standing.from_text(preview, now)  # a standing approval has to be one the desk can hold to; other rule asks pass
     return {
         "row": "ask", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": new_ask_id(),
         "from": _clip(from_profile, 60) or "unknown", "card": _clip(args.get("card") or args.get("ref"), 40),
@@ -319,26 +398,30 @@ def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: 
 
 
 def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int], gate_rule: str,
-                  answered: bool = False, self_ok: bool = False) -> Optional[str]:
-    """The hard lines. None = allowed; else the plain-English reason it is not."""
-    ask = st.get("ask")
+                  said: str = "", self_ok: bool = False) -> Optional[str]:
+    """The hard lines. None = allowed; else the plain-English reason it is not. ``said`` is what the owner's own
+    line says ("approve", "refuse" or "")."""
+    ask, first = st.get("ask"), st.get("verdict") or {}
     if ask is None:
         return "no such ask in the ledger"
+    if st.get("refused"):
+        return "this ask was refused, and a no is final: nothing goes on it. The asker files a new one"
     if verdict == "owner_answer":
-        v = st.get("verdict")
-        if not v or v.get("verdict") != "forward":
-            return "only a forwarded ask takes the boss's answer"
+        if said == "refuse":
+            return None  # he can say no at any time, to anything, also after a yes
+        lines = answer_lines(str(ask.get("ask_id")))
         if st.get("answer"):
-            return "this ask already has the boss's answer"
-        if not answered:
-            return ("he hasn't answered this one. He decides by sending one of these lines by itself, in his own chat with "
-                    f"you:\n{answer_lines(str(ask.get('ask_id')))}\nNothing else he says counts as his answer, and a yes "
-                    "stops counting once he writes something else")
+            return f"this ask already has the boss's answer (yes). To take it back he sends: no {ask.get('ask_id')}"
+        if first.get("verdict") != "forward":
+            return "only a forwarded ask takes the boss's answer"
+        if said != "approve":
+            return (f"he hasn't answered this one. He decides by sending one of these lines by itself, in his own chat with you:\n{lines}\n"
+                    "Nothing else he says counts as his answer, and a yes stops counting once he writes something else")
         return None
     if verdict not in VERDICTS:
         return f"verdict must be one of {', '.join(VERDICTS)} or owner_answer"
-    if st.get("verdict"):
-        return f"this ask was already decided ({st['verdict'].get('verdict')})"
+    if first and not (verdict == "refuse" and (first.get("verdict") != "forward" or st.get("answer"))):
+        return f"this ask was already decided ({first.get('verdict')})"  # a yes can still be taken back
     if verdict == "forward":
         if owner_item not in OWNER_ITEMS:
             return "a forward names the owner-only item it falls under (owner_item 1-99)"
@@ -365,7 +448,7 @@ def make_verdict(st: dict, verdict: str, *, by: str, now: float, gate_rule: str 
         "target": ask.get("target", ""), "gate_rule": _clip(gate_rule, 160), "verdict": verdict, "by": by,
         "evidence": _evidence(evidence) or ([f"preview sha256:{ask['preview_sha256']}"]
                                             if ask.get("preview_sha256") else []),
-        "until": _clip(until, 80) or ("one execution" if verdict == "approve" else ""),
+        "until": _clip(until, 80) or ("one execution" if verdict in ("approve", "standing") else ""),
         "owner_item": owner_item if verdict == "forward" else ask.get("owner_item"),
         "note": _clip(note, 300),
         # what gatekeeper needs, inside the signed row (the ask row itself is unsigned).
@@ -381,7 +464,7 @@ def make_answer(st: dict, *, by: str, now: float, quote: str, decision: str, not
         "row": "owner_answer", "ts": _iso(now, tz), "t": round(now, 3), "ask_id": ask["ask_id"],
         "card": ask.get("card", ""), "class": ask.get("class", ""), "target": ask.get("target", ""),
         "verdict": decision, "by": "owner", "recorded_by": by, "quote": str(quote).strip()[:2000],
-        "owner_item": st["verdict"].get("owner_item"), "note": _clip(note, 300),
+        "owner_item": (st["verdict"] or ask).get("owner_item"), "note": _clip(note, 300),
         "send_keys": [e for e in ask.get("evidence") or [] if str(e).startswith("send_key:")],
     }
 
@@ -389,7 +472,7 @@ def make_answer(st: dict, *, by: str, now: float, quote: str, decision: str, not
 def counts(rows: Iterable[dict], since: float = 0.0) -> dict:
     """Verdict counts for a summary: approved, refused, forwarded, answered, open asks."""
     rows = list(rows)
-    out = {"asks": 0, "approve": 0, "refuse": 0, "forward": 0, "owner_answer": 0, "open": 0, "awaiting_owner": 0}
+    out = {"asks": 0, "approve": 0, "standing": 0, "refuse": 0, "forward": 0, "owner_answer": 0, "open": 0, "awaiting_owner": 0}
     decided = {r.get("ask_id") for r in rows if r.get("row") == "verdict"}
     answered = {r.get("ask_id") for r in rows if r.get("row") == "owner_answer"}
     forwarded = {r.get("ask_id") for r in rows if r.get("row") == "verdict" and r.get("verdict") == "forward"}
@@ -401,7 +484,7 @@ def counts(rows: Iterable[dict], since: float = 0.0) -> dict:
                 out["asks"] += 1
             if r.get("ask_id") not in decided:
                 out["open"] += 1
-        elif kind == "verdict" and t >= since and r.get("verdict") in VERDICTS:
+        elif kind == "verdict" and t >= since and r.get("verdict") in (*VERDICTS, "standing"):
             out[r["verdict"]] += 1
         elif kind == "owner_answer" and t >= since:
             out["owner_answer"] += 1

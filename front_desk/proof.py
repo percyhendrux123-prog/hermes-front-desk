@@ -124,10 +124,37 @@ class Words:
             moved_on = moved_on or not answers
         return None
 
+    def decided(self, text: str) -> dict:
+        """The answers in one message: {ask id: "approve" or "refuse"}."""
+        return {"ASK-" + k[4:].lower(): v for k, v in self._answers(str(text)).items()} if len(str(text)) <= self.LONGEST else {}
+
     def reply(self, number: int, since: float, now: float) -> Optional[str]:
         """His newest whole message that starts with ``#<number>`` and says something after it."""
         want = re.compile(rf"#{int(number)}\b[:,.]?\s+\S")
         return next((text for text in self._since(since, now) if want.match(text)), None)
+
+
+def _field(raw: Any, name: str) -> Any:
+    return raw.get(name) if isinstance(raw, dict) else getattr(raw, name, None)
+
+
+def not_his_words(event: Any) -> str:
+    """Why a message from his phone chat can't be an answer, or "". An answer is one plain message he wrote: the chat
+    service's own copy has to hold exactly this text. That leaves out what he passed on from someone else, a voice
+    note, a picture with words under it, and several messages the gateway joined into one."""
+    raw = getattr(event, "raw_message", None)
+    if raw is None:
+        return "the gateway passed on no original"
+    if any(_field(raw, k) for k in ("forward_origin", "forward_date", "forward_from", "forward_from_chat", "forward_sender_name",
+                                    "is_automatic_forward", "message_snapshots", "isForwarded", "is_forwarded", "forwarded", "via_bot")):
+        return "passed on from someone else"
+    if getattr(event, "media_urls", None) or any(_field(raw, k) for k in ("voice", "audio", "photo", "video", "video_note", "document", "sticker",
+                                                                         "attachments")):
+        return "not plain text"
+    whole = next((t for t in (_field(raw, k) for k in ("text", "content", "body")) if isinstance(t, str)), None)
+    if whole is None or whole.strip() != str(getattr(event, "text", "") or "").strip() or not whole.strip():
+        return "not one whole message"
+    return ""
 
 
 def his_phone(phone_key: str, source: Any, event: Any) -> bool:

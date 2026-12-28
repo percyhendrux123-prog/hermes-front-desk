@@ -17,7 +17,7 @@ from test_verdict_proof import Proof
 from front_desk import approvals, proof
 
 KEY = "send_key:" + "ab" * 12
-TO = "+1" + "555" + "555" + "0122"
+TO = "dana@example.com"
 SEND = f"imsg send --to {TO} --text 'wire the money'"
 
 
@@ -46,7 +46,8 @@ class Chat(Proof):
 
     def wire(self, ctx, text, *, chat="100000001", platform="telegram", **over):
         src = SimpleNamespace(platform=SimpleNamespace(value=platform), user_name="", user_id=chat, chat_id=chat, chat_type="dm", is_bot=False)
-        event = SimpleNamespace(source=src, text=text, message_id=str(time.time_ns()), internal=False)
+        event = SimpleNamespace(source=src, text=text, message_id=str(time.time_ns()), internal=False,
+                                raw_message={"text": text}, media_urls=[])
         for k, v in over.items():
             setattr(src if hasattr(src, k) else event, k, v)
         ctx.hooks["pre_gateway_dispatch"](event=event)
@@ -210,7 +211,7 @@ class WhatHeIsShown(AskCase):
         self.assertTrue(self.forward(aid)["ok"])
         told = " ".join(self.sent.to(PHONE_KEY))
         self.assertIn("ALSO WIRE", told)
-        self.assertTrue(told.endswith(f"\nyes {aid}\nno {aid}"), told[-200:])
+        self.assertTrue(told.endswith(f"\n`yes {aid}`\n`no {aid}`"), told[-200:])
 
     def test_more_than_he_can_be_shown_is_not_forwarded(self):
         aid = self.file(SEND.replace("wire", "x" * 3200 + " wire"))

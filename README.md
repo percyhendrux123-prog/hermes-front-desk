@@ -26,6 +26,7 @@ Type `/notify` to see your settings. Change them the way you'd say it:
 /notify check every 3 hours
 /notify watch card waiting on me over 2 hours
 /notify that could have waited, vendor updates only matter when a date or price changes
+/notify standing
 ```
 
 `/notify` works at the computer and in the phone chat you set, nowhere else. Each change is echoed back with the exact line that undoes it. Words it doesn't understand change nothing. It's a fixed phrase list, not a model guess, so the same words always make the same change.
@@ -145,17 +146,44 @@ One way for a helper agent to ask before it acts: `front_desk_escalate(kind="app
 - The orchestrator decides with `front_desk_verdict`: `approve` or `refuse`, naming the rule it rests on, or `forward` to you. Approve and refuse comment on the agent's card and unblock it. An ask never times out to you; after 15 minutes without a verdict it is put before the orchestrator once more.
 - `owner_item` is a number from your own list of things only you decide. An ask that carries one, or has class `rules`, can't be approved by the orchestrator. It can only be forwarded or refused.
 - **The approver sees what would really go.** For a send, the preview is the exact command. The desk shows it, with the text of any message file it names, next to the asker's own title, and a verdict counts only for what was shown. If the command or a file changed since, the verdict comes back once with the new text to read. The signed row carries a hash of the command and each file, and Gatekeeper releases nothing else.
-- A forward becomes a T2 item that shows you all of what it covers. An ask too long to show you whole (3,000 characters) can't be forwarded; the agent shortens or splits it. Characters nobody can see are spelled out.
-- **You decide with one line, sent by itself:** `yes ASK-1a2b3c4d` or `no ASK-1a2b3c4d`. Every notice ends with the two lines, ready to copy. The desk reads the decision from your message. The agent can't pass in your words or say what you meant, and nothing else you write counts: not "send it", not a yes to another question. The newest answer wins, and a yes you haven't seen acted on stops counting once you write something other than another answer. Several lines answer several asks.
+- **A file is named by its full path.** The desk shows and hashes every file a send reads its words from. A send that names one any other way (`m.txt`, `~/m.txt`, a name with a space, `MEDIA:`) is turned back. Other kinds of work may use `-f` for something else, so there the notice says "Not shown" beside it.
+- A forward becomes a T2 item that shows you all of what it covers. Every line of the asker's text starts with `> `, so it can't pass for a line of the desk's own. An ask too long to show you whole (3,000 characters) can't be forwarded; the agent shortens or splits it. Characters nobody can see are spelled out.
+- **You decide with one line, sent by itself:** `yes ASK-1a2b3c4d` or `no ASK-1a2b3c4d`. Every notice ends with the two lines, ready to copy. The desk reads the decision from your message. The agent can't pass in your words or say what you meant, and nothing else you write counts: not "send it", not a yes to another question. Several lines in one message answer several asks.
+- **A no is final, and it works after a yes.** The desk writes it down the moment you send it, with no agent in between, and Gatekeeper releases nothing on that ask from then on. If the send already went, you are told so. You can also say no to something the orchestrator approved. To change your mind the other way, the asker files a new ask.
+- **A yes stops counting once you send anything else that isn't an answer**, if it hasn't been recorded yet. That includes a voice note, a picture, or words that redirect a running turn (Hermes's `display.busy_input_mode: interrupt`).
+- **On your phone, an answer is one plain message you wrote.** A forwarded message, a picture with words under it and messages the gateway joined together never count as a yes. Neither does anything on a chat service whose adapter doesn't pass on the original message.
 - The orchestrator relays the notice, so it could word it wrongly. `/notify show ASK-1a2b3c4d` prints the ask straight from the desk, with no agent in between.
 - The desk keeps your last 60 messages in memory for this, never on disk. After a restart, answer again.
 - Only the profile named in `orchestrator_profile` gives verdicts, never a delegated sub-agent or a Kanban worker, and never on its own ask. The one exception is an ask filed by one of its own Kanban workers, and only while that worker's card is live: the ask must come from the card's newest run, name the same card, and be less than a day old. An old card backs nothing.
 - **A verdict needs you there.** Not looking like a worker proves nothing, so the desk asks for proof of your own open session. When you type in the orchestrator's chat, or in the phone chat you set, the desk makes a ticket for that chat, in memory only: never written, logged, put in an environment or shown to the model. At the computer the turn has to come from a connected app; a turn Hermes starts by itself (a goal, a loop, another agent, a plugin) names none and makes no ticket. On the phone only a message the chat service delivered to your own direct chat counts. A group never does. It runs out 15 minutes after your last input (`verdict_minutes`, 1 to 120). No ticket, no verdict: asks that come in while you're away wait for you.
 - By default the ticket also needs the Hermes desktop app (or any client that reports your own activity). A terminal session doesn't count, because a script can start one and type into it. If you work only in a terminal, set `verdict_sessions: typed`; any program running as you can then open such a session itself. The terminal client also has to announce itself to Hermes; one that doesn't gets no ticket. Hermes before v0.23.4 can't report activity, so there only `typed` can give verdicts, and only where Hermes says which client sent a turn.
 
+### Approvals in advance
+
+Some work you approve once and don't want to be asked about again. That is a standing approval: one command word for word, where only the message may differ, with who may use it, how often, until when, and the words you approved it with.
+
+An agent proposes one as an ask of class `rules` whose preview is this:
+
+```json
+{"standing": "S-1", "name": "Weekly report to the community", "class": "send",
+ "command": ["hermes", "send", "--to", "telegram:-100", "--file", "<file>"],
+ "from": ["default"], "per_day": 1, "max_chars": 3500, "ends": "2027-06-30",
+ "his_words": "send the weekly update once it is reviewed", "said_on": "2026-12-01", "review": true}
+```
+
+- You are shown it in plain words, and turn it on with `yes ASK-...`. `/notify standing` lists the ones in force. `no ASK-...` takes one back.
+- The rule lives in your signed answer in the ledger, with its hash. There is no list file to edit, and an edited row stops counting.
+- An ask that fits goes through at once, as `standing rule S-1`. It is never recorded as your answer, and it is listed in the next brief. One that doesn't fit goes the ordinary way, with the reason on it.
+- `<file>` is one text file by its full path. `<text>` is one quoted message, or `"$(cat /full/path)"`. Nothing else in the command may differ, so who it goes to is always fixed.
+- Optional: `hours` (`"08:00-20:00"`), `media` (pictures, clips and PDFs may go) and `review`. With `review`, the ask names a finished card of the last 7 days (evidence `review:t_...`), other than its own, whose result contains the first 16 characters of the text's sha256.
+- Only `send` and `spin` can stand. Money, deletes and rule changes are asked each time. A rule lasts a year at most.
+- Gatekeeper checks the rule again for itself before it releases a send. How often, the hours, the length and the review are checked by the desk only.
+
 Verdict rows are signed with a key kept next to the ledger (`approvals.key`, 0600). [Gatekeeper](https://github.com/percyhendrux123-prog/hermes-gatekeeper) can use a signed approval to let one held send through, once. Front Desk itself never sends or runs the approved action.
 
-This isn't a sandbox: a program running as you can read the key and sign its own row, without the verdict tool. Nothing in this layer can stop that, because the key has to be where the desk can use it. For sends, Gatekeeper's optional [send door](https://github.com/percyhendrux123-prog/hermes-gatekeeper#the-send-door-when-the-agent-can-write-its-own-scripts) closes it: the key, the send login and your yes belong to another OS user, and a row in this ledger opens nothing there.
+Front Desk and Gatekeeper have to agree on what the rows mean. Both carry the same number, `APPROVALS_CONTRACT`; upgrade them together, with the gateway stopped. An older Gatekeeper releases nothing on this version's rows.
+
+This isn't a sandbox: a program running as you can read the key and sign its own row, without the verdict tool. That goes for standing approvals too. Nothing in this layer can stop that, because the key has to be where the desk can use it. For sends, Gatekeeper's optional [send door](https://github.com/percyhendrux123-prog/hermes-gatekeeper#the-send-door-when-the-agent-can-write-its-own-scripts) closes it: the key, the send login and your yes belong to another OS user, and a row in this ledger opens nothing there.
 
 ## Support promise timers
 
@@ -241,10 +269,10 @@ For scripts: `hermes front-desk escalate --category cron_error --title "Backup f
 What it reads, writes and runs, checked against the code. The same facts in one sentence, as used in the plugin catalog entry, are in `CATALOG-DISCLOSURE.txt`.
 
 - **Writes** inside its data dir `<hermes home>/plugin-data/front-desk/`: `desk.db` (SQLite: escalation titles, short details, decisions, timestamps, daily alert counts, a pending rule offer, your answers to T2 items, support ticket ids, titles and times) and `settings.yaml` (+ `settings.yaml.bak`). `settings_path` can point the settings elsewhere.
-- **Writes** outside it: the approvals ledger (`ledger_path`; else an `approvals.jsonl` already in a folder under `~/.hermes`; else `~/.hermes/approvals/approvals.jsonl`), with `approvals.key` and `asks/` beside it, once an approval ask is filed. The ledger holds asks, verdicts and your answers.
+- **Writes** outside it: the approvals ledger (`ledger_path`; else an `approvals.jsonl` already in a folder under `~/.hermes`; else `~/.hermes/approvals/approvals.jsonl`), with `approvals.key`, `asks/` and an empty lock file (`.standing`) beside it, once an approval ask is filed. The ledger holds asks, verdicts, your answers and your standing approvals.
 - **Writes to the Kanban board** through the host's own functions (never raw SQL): for a watch you marked `card: true`, one unassigned card per watch and a comment per breach; for an approval ask, a comment with the verdict on the asker's card, and unblocking that card if it is blocked. Nothing else on the board is ever changed.
-- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, the first 4,000 characters of a card's text for matching only, statuses, block reasons, summaries, worker process ids, a run's number and times), the files a waiting send names (to show them to the approver), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
-- **Inbound messages:** the `pre_gateway_dispatch` hook only observes. It never skips or rewrites a message, and it stores the name you gave that person and the chat id, never the message text. Your own messages in your phone chat are kept in memory, to read your answers. It records only senders you listed under `people`.
+- **Reads, read-only:** the Kanban board (`kanban.db`: event kinds, card titles, the first 4,000 characters of a card's text for matching only, statuses, block reasons, summaries, worker process ids, a run's number and times, and the result of a card an ask names as its review), the files a waiting send names (to show them to the approver), the names in `<ledger>.used/` (Gatekeeper's marks for sends that went), `<hermes home>/cron/jobs.json` (job name, status, error text), and `<hermes home>/state.db` (only the newest user-message timestamp in local sessions, for v0.23.3 presence).
+- **Inbound messages:** the `pre_gateway_dispatch` hook only observes. It never skips or rewrites a message, and it stores the name you gave that person and the chat id, never the message text. Your own messages in your phone chat are kept in memory, to read your answers. It records only senders you listed under `people`. The `pre_api_request` hook reads only what you added to a running turn at the computer, to read your answers there too.
 - **Sends:** only through `ctx.inject_message`, and only into your own chats: the orchestrator's live session, the phone chat you configured, or, for a reply you were waiting for, a local chat you typed in before. A drop file that names any other chat is not delivered there.
 - **Background work:** a short-lived thread runs one poll-and-deliver pass. It starts from a Kanban dispatcher tick, a turn or an inbound gateway message, at most every 20 seconds. A board event (`kanban_task_blocked` / `kanban_task_completed`) or a `front_desk_escalate` call starts one right away. There is never more than one pass at a time, no long-running thread, and no timer of its own. The gateway hook checks whether the message is from your own phone chat and puts the sender on an in-memory queue. That pass does the matching and storing.
 - **Runs** one command: `/bin/ps`, when `front_desk_verdict` is called, as a second check that the session wasn't started by a Kanban worker. If the check fails, the verdict is refused.
