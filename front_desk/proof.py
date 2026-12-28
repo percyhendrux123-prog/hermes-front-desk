@@ -7,9 +7,11 @@ session has. When a person types in that session, the desk makes a ticket for it
 * lives in this process's memory only. It is never written, logged, put in an environment or shown
   to the model, so another process has nothing to read or pass on.
 * belongs to one session and one process, and runs out ``ttl_s`` after the person's last input.
-* needs a client that reports the person's own activity on the device or in the app window, or the one
-  phone chat he configured as his (the chat service vouches for who typed there). The
-  Hermes desktop app does. A command-line session, which a script can start and type into, does not.
+* needs a turn that a connected client sent. A turn Hermes started by itself (a goal or a loop going on, a
+  message from another agent or a plugin) names no client, so it is not the owner typing.
+* needs that client to report the person's own activity on the device or in the app window. The Hermes
+  desktop app does. A command-line session, which a script can start and type into, does not.
+* or comes from the one phone chat he set as his, for a message the chat service delivered there.
 
 No ticket, no verdict. Every unknown answer (an older Hermes, an error, a missing key) is a no.
 """
@@ -17,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-import unicodedata
+import re
 from collections import deque
 from typing import Any, Optional
 
@@ -78,33 +80,64 @@ class Tickets:
 
 
 class Words:
-    """What the owner typed in his own chats lately, in memory only, to check a quote against."""
-    KEEP, DAY_S, EARLIER_S = 60, 24 * 3600.0, 3600.0
+    """What the owner typed in his own chats lately, whole messages only, in memory only.
+
+    Nobody else decides what he meant. An answer to an ask is one line he sends by itself, ``yes ASK-1a2b3c4d``
+    or ``no ASK-1a2b3c4d``, and the decision is read from that line. An answer to another item is a message
+    that starts with its number, ``#12 go with the second one``, kept whole."""
+    KEEP, DAY_S, LONGEST = 60, 24 * 3600.0, 2000
+    _LINE = re.compile(r"(yes|no)[,:]?[ \t]+(ASK-[0-9a-f]{8})[.!]?", re.I)
 
     def __init__(self) -> None:
         self._said: deque = deque(maxlen=self.KEEP)
 
-    @staticmethod
-    def _plain(text: str) -> str:
-        text = unicodedata.normalize("NFKC", str(text)).casefold().replace("\u2019", "'")
-        return " ".join(text.split()).strip(" \"'\u201c\u201d.!")
-
     def add(self, text: str, now: float) -> None:
-        self._said.append((now, self._plain(text[:20_000])))
+        text = str(text).strip()
+        # Too long to be an answer. It still counts as something he said since, so it is kept as blank.
+        self._said.append((now, text if len(text) <= self.LONGEST else ""))
 
-    def heard(self, quote: str, since: float, now: float) -> bool:
-        """True when he typed these words after ``since``. Words from up to an hour before count too when there
-        are at least three of them: 'yes' alone could have answered something else."""
-        want = self._plain(quote)
-        if not want or len(want) > 2000:
-            return False
-        early = self.EARLIER_S if len(want.split()) >= 3 else 0.0
-        for at, said in self._said:
-            if max(since - early, now - self.DAY_S) <= at <= now + 1:
-                i = said.find(want)
-                while i >= 0:
-                    before, after = said[i - 1:i], said[i + len(want):i + len(want) + 1]
-                    if not (before.isalnum() or after.isalnum()):
-                        return True
-                    i = said.find(want, i + 1)
-        return False
+    def _since(self, since: float, now: float) -> list:
+        """His messages after ``since``, newest first, no older than a day."""
+        return [text for at, text in reversed(self._said) if max(since, now - self.DAY_S) <= at <= now + 1]
+
+    def _answers(self, text: str) -> dict:
+        """{ask id: "approve" or "refuse"} when every line of the message is a plain answer, else {}."""
+        out: dict = {}
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            m = self._LINE.fullmatch(line.strip())
+            if m is None or m.group(2).upper() in out:
+                return {}
+            out[m.group(2).upper()] = "approve" if m.group(1).lower() == "yes" else "refuse"
+        return out
+
+    def answer(self, ask_id: str, since: float, now: float) -> Optional[tuple[str, str]]:
+        """(decision, his whole message) for one ask, from his newest answer to it. A yes stops counting once he
+        has typed anything other than another plain answer: it may have been a second thought."""
+        moved_on = False
+        for text in self._since(since, now):
+            answers = self._answers(text)
+            decision = answers.get(ask_id.upper())
+            if decision:
+                return None if decision == "approve" and moved_on else (decision, text)
+            moved_on = moved_on or not answers
+        return None
+
+    def reply(self, number: int, since: float, now: float) -> Optional[str]:
+        """His newest whole message that starts with ``#<number>`` and says something after it."""
+        want = re.compile(rf"#{int(number)}\b[:,.]?\s+\S")
+        return next((text for text in self._since(since, now) if want.match(text)), None)
+
+
+def his_phone(phone_key: str, source: Any, event: Any) -> bool:
+    """Did this message reach the gateway from the owner's own direct chat? The chat service vouches for who types
+    in a direct chat. In a group anybody may, so a group never counts, and neither does a bot or a message the
+    host made itself."""
+    parts = str(phone_key or "").split(":")
+    platform = getattr(source, "platform", "")
+    platform = str(getattr(platform, "value", None) or platform or "")
+    chat = str(getattr(source, "chat_id", "") or "")
+    return bool(len(parts) >= 5 and chat and parts[2] == platform and parts[3] == "dm" and chat in parts[4:]
+                and getattr(source, "chat_type", "") == "dm" and not getattr(source, "is_bot", False)
+                and not getattr(event, "internal", False))

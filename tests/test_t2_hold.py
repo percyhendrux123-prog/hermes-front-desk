@@ -124,19 +124,21 @@ class T2Hold(DeskCase):
         # triage cannot close it without the boss's words
         res = self.desk.triage(eid, "handled", "done it")
         self.assertFalse(res["ok"])
-        self.assertIn("quote", res["error"])
-        res = self.desk.triage(eid, "handled", "done it", quote="   ")
+        self.assertIn(f"starts with #{eid}", res["error"])
+        self.says("Go with offer A.")  # to which question?
+        res = self.desk.triage(eid, "handled", "done it")
         self.assertFalse(res["ok"])
         self.assertIsNone(self.desk.store.row(eid)["answered_at"])
         self.assertIn("Your list (T2, open 1):", self.desk.build_brief())
 
-        res = self.desk.triage(eid, "handled", "He picked", quote="Go with offer A.")
+        self.says(f"#{eid} Go with offer A.")
+        res = self.desk.triage(eid, "handled", "He picked")
         self.assertTrue(res["ok"])
         row = self.desk.store.row(eid)
         self.assertEqual((row["status"], row["answer_quote"], row["answered_at"]),
-                         ("handled", "Go with offer A.", at(7, 31, day=5)))
+                         ("handled", f"#{eid} Go with offer A.", at(7, 31, day=5)))
         self.assertNotIn("Your list", self.desk.build_brief())
-        self.assertFalse(self.desk.answer_t2(eid, "again")["ok"])  # answered once only
+        self.assertFalse(self.desk.answer_t2(eid)["ok"])  # answered once only
 
     def test_unanswered_t2_survives_timeouts_and_digests(self):
         from helpers import base_settings
@@ -185,12 +187,13 @@ class T2Hold(DeskCase):
         self.assertTrue(res["ok"])
         self.assertEqual(self.desk.store.row(eid)["status"], "notify")
 
-    def test_answer_t2_refuses_non_t2_and_empty_quote(self):
+    def test_answer_t2_refuses_non_t2_and_silence(self):
         eid = self.desk.ingest(self.ev(key="plain"))
-        self.assertFalse(self.desk.answer_t2(eid, "words")["ok"])
+        self.assertFalse(self.desk.answer_t2(eid)["ok"])
         t2 = self.desk.ingest(t2_card())
-        self.assertFalse(self.desk.answer_t2(t2, "")["ok"])
-        self.assertTrue(self.desk.answer_t2(t2, "Yes, ship it.")["ok"])
+        self.assertFalse(self.desk.answer_t2(t2)["ok"])
+        self.says(f"#{t2} Yes, ship it.")
+        self.assertTrue(self.desk.answer_t2(t2)["ok"])
 
 
 class T2Migration(unittest.TestCase):
@@ -214,25 +217,6 @@ class T2Migration(unittest.TestCase):
         row = s.row(1)
         for col in ("tier", "repinged_at", "answered_at", "answer_quote"):
             self.assertIsNone(row[col])
-
-
-class T2ToolSchema(unittest.TestCase):
-    def test_triage_schema_has_quote(self):
-        import importlib.util
-        import sys
-        from pathlib import Path
-        root = Path(__file__).resolve().parents[1]
-        spec = importlib.util.spec_from_file_location("front_desk_plugin_h94", root / "__init__.py",
-                                                      submodule_search_locations=[str(root)])
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["front_desk_plugin_h94"] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except Exception as exc:  # the plugin module may need Hermes; fall back to a text check
-            src = (root / "__init__.py").read_text()
-            self.assertIn('"quote": {"type": "string"', src, exc)
-            return
-        self.assertIn("quote", mod.TRIAGE_SCHEMA["parameters"]["properties"])
 
 
 if __name__ == "__main__":

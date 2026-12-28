@@ -85,9 +85,11 @@ class Desk:
             tz = None  # normalize() refuses bad names; this only guards a hand-built dict
         return datetime.fromtimestamp(t, tz or datetime.now().astimezone().tzinfo)
 
-    # Did the boss type these words, recently, in his own chat? The plugin supplies the answer from memory
-    # (proof.Words). With nothing to ask, no quote counts.
-    heard: Callable[[str, float], bool] = staticmethod(lambda quote, since: False)
+    # What the boss himself typed since a moment, in his own chat: the plugin answers from memory (proof.Words).
+    # his_answer(ask id, since) -> (decision, message); his_reply(item number, since) -> message. Nobody passes
+    # his words in, so nobody else can say what he meant. With nothing to ask, he hasn't answered.
+    his_answer: Callable[[str, float], Optional[tuple]] = staticmethod(lambda ask_id, since: None)
+    his_reply: Callable[[int, float], Optional[str]] = staticmethod(lambda number, since: None)
 
     def live_session(self) -> Optional[dict]:
         return self.store.get("live")
@@ -288,7 +290,7 @@ class Desk:
 
     # ------------------------------------------------------------------ triage
     def triage(self, event_id: int, decision: str, note: str = "", urgent: bool = False,
-               in_live_session: bool = False, viewers_now: Optional[list] = None, quote: str = "") -> dict:
+               in_live_session: bool = False, viewers_now: Optional[list] = None) -> dict:
         """The orchestrator's call: handle it myself, or tell the boss."""
         row = self.store.row(int(event_id))
         if row is None:
@@ -302,14 +304,10 @@ class Desk:
                 "(approve, refuse, forward; owner_answer once the boss has answered a forward).")}
         if row["tier"] == "T2":
             if decision == "handled":
-                if not (quote or "").strip():
-                    return {"ok": False, "status": row["status"], "error": (
-                        f"#{event_id} is a T2 item: it closes only with the boss's own "
-                        "words. Pass quote=\"<his exact words>\" with decision 'handled'.")}
-                return self.answer_t2(row["id"], quote, note)
+                return self.answer_t2(row["id"], note)
             return {"ok": True, "status": row["status"], "message": (
                 "T2 item: the boss is pinged now, re-pinged once at 4 h, then it tops every brief "
-                "until his words are quoted on it.")}
+                "until he answers it.")}
         if row["override"]:
             self.store.transition(row["id"], (row["status"],), note=note)
             return {"ok": True, "status": row["status"],
@@ -343,24 +341,26 @@ class Desk:
                 "message": f"Routed: {after['status']} via {after['channel'] or 'digest'} "
                            f"(presence {pres.state}, {pres.mode})."}
 
-    def answer_t2(self, event_id: int, quote: str, note: str = "") -> dict:
-        """close a T2 item with the boss's own words, quoted on the event."""
+    def answer_t2(self, event_id: int, note: str = "") -> dict:
+        """Close a T2 item with the boss's own message, kept whole on the event."""
         row = self.store.row(int(event_id))
         if row is None:
             return {"ok": False, "error": f"no escalation #{event_id}"}
         if row["tier"] != "T2":
             return {"ok": False, "error": f"#{event_id} is not a T2 item"}
-        quote = (quote or "").strip()
-        if not quote:
-            return {"ok": False, "error": "a T2 item closes only with the boss's own words (quote)"}
-        if not self.heard(quote, float(row["created_at"] or 0)):
-            return {"ok": False, "status": row["status"], "error": f"Not closed: {approvals.HEARD_HELP}."}
-        if not self.store.answer(row["id"], quote, self.clock(), (note or "")[:500]):
+        if row["answered_at"] is not None:
             return {"ok": False, "error": f"#{event_id} was already answered"}
-        return {"ok": True, "status": "handled", "message": "T2 closed with the boss's words quoted."}
+        said = self.his_reply(row["id"], float(row["created_at"] or 0))
+        if not said:
+            return {"ok": False, "status": row["status"], "error": (
+                f"Not closed: #{event_id} is a T2 item, and the boss hasn't answered it. It closes when he sends a message "
+                f"that starts with #{event_id}, in his own chat with you.")}
+        if not self.store.answer(row["id"], said, self.clock(), (note or "")[:500]):
+            return {"ok": False, "error": f"#{event_id} was already answered"}
+        return {"ok": True, "status": "handled", "message": f"T2 closed. His whole message: {said}"}
 
     def open_t2(self) -> list:
-        """Every unanswered T2 item, oldest first. Nothing but a quoted answer takes one off."""
+        """Every unanswered T2 item, oldest first. Nothing but his own answer takes one off."""
         with self.store._conn() as c:
             return list(c.execute("SELECT * FROM events WHERE tier='T2' AND answered_at IS NULL "
                                   "ORDER BY created_at, id"))
@@ -511,8 +511,8 @@ class Desk:
                                   decided_by="orchestrator_verdict", note=note[:500], briefed_at=now)
 
     def verdict(self, ask_id: str, verdict: str, *, by: str, gate_rule: str = "", note: str = "",
-                evidence: Any = None, owner_item: Any = None, until: str = "", quote: str = "",
-                owner_decision: str = "", self_ok: bool = False, proof: Optional[dict] = None) -> dict:
+                evidence: Any = None, owner_item: Any = None, until: str = "",
+                self_ok: bool = False, proof: Optional[dict] = None) -> dict:
         """The orchestrator's one verdict path. Every call that passes the hard lines is a ledger row."""
         ask_id = str(ask_id or "").strip()
         if self.ledger is None:
@@ -530,9 +530,9 @@ class Desk:
         st = approvals.state(rows, ask_id)
         if self_ok and verdict == "approve" and (st.get("ask") or {}).get("from") == by:
             self_ok = self._worker_ask_is_real(st["ask"], by)  # asker_task is checked, not trusted
+        said = self.his_answer(ask_id, float((st["verdict"] or {}).get("t") or 0)) if verdict == "owner_answer" else None
         why = approvals.check_verdict(st, verdict, by=by, owner_item=item, gate_rule=gate_rule or "",
-                                      quote=quote or "", decision=owner_decision or "", self_ok=self_ok,
-                                      heard=verdict == "owner_answer" and self.heard(quote or "", float((st["verdict"] or {}).get("t") or 0)))
+                                      answered=bool(said), self_ok=self_ok)
         if why:
             return {"ok": False, "error": why}
         covers: dict = {}
@@ -547,9 +547,14 @@ class Desk:
                 return {"ok": False, "covers": what["text"], "error": (
                     "Read this first: 'covers' is exactly what would be sent, whatever the title says. If it is right, "
                     "give the same verdict again.")}
+        his_copy = ""
+        if verdict == "forward":
+            his_copy, why = self._for_his_eyes(st["ask"])
+            if why:
+                return {"ok": False, "error": why}
         now, tz = self.clock(), self._tz()
         if verdict == "owner_answer":
-            row = approvals.make_answer(st, by=by, now=now, quote=quote, decision=owner_decision, note=note, tz=tz)
+            row = approvals.make_answer(st, by=by, now=now, quote=said[1], decision=said[0], note=note, tz=tz)
         else:
             row = approvals.make_verdict(st, verdict, by=by, now=now, gate_rule=gate_rule, note=note,
                                          evidence=evidence, owner_item=item, until=until, tz=tz)
@@ -568,12 +573,10 @@ class Desk:
             self.store.put("ledger_cursor", 0)
             self.poll_asks()
         self._apply_to_event(row)
-        if verdict == "forward" and covers:  # he decides on the words themselves, not on the asker's title
+        if verdict == "forward":  # he decides on the words themselves, not on the asker's title
             ev = self._ask_event(ask_id)
-            text = approvals.shown(self.ledger, st["ask"])["text"]
-            if ev is not None and text:
-                self.store.transition(ev["id"], (ev["status"],), note=f"{ev['note']} It would run exactly: {text[:700]}"
-                                      + (" (cut here; the rest is in the ask)" if len(text) > 700 else ""))
+            if ev is not None:
+                self.store.transition(ev["id"], (ev["status"],), note=f"{ev['note']} {his_copy}")
         card = str(st["ask"].get("card") or "")
         told = self._tell_card(card, row)
         if verdict == "forward":
@@ -583,8 +586,35 @@ class Desk:
                 "card_updated": told,
                 "message": {"approve": "Approved and logged. The asker may act once, inside the ask.",
                             "refuse": "Refused and logged. The asker does not act.",
-                            "forward": "Forwarded to the boss as a T2 item; it closes only with his words quoted."
+                            "forward": f"Forwarded to the boss as a T2 item. He answers with 'yes {ask_id}' or 'no {ask_id}', by itself."
                             }.get(verdict, f"The boss's answer is logged ({final}).")}
+
+    def _for_his_eyes(self, ask: dict) -> tuple[str, str]:
+        """(what a forward shows him, "") or ("", why it can't be forwarded). He sees all of it or isn't asked."""
+        if not ask.get("preview_sha256"):
+            return "It came with no exact command or text, only the title above.", ""
+        what = approvals.shown(self.ledger, ask)
+        if what["problem"]:
+            return "", f"This ask can't be forwarded: {what['problem']}. The asker files a new one."
+        if len(what["text"]) > approvals.OWNER_SHOWN:
+            return "", (f"This ask is too long to show him whole ({len(what['text'])} characters; {approvals.OWNER_SHOWN} fit). "
+                        "The asker shortens it or splits it.")
+        return f"This is exactly what it covers:\n{what['text']}", ""
+
+    def ask_for_his_eyes(self, ask_id: str) -> str:
+        """The same, printed by the desk itself on his own command, with no agent in between."""
+        try:
+            st = approvals.state(approvals.read(self.ledger)[0], ask_id) if self.ledger else {}
+        except (OSError, approvals.AskError):
+            return "The approvals ledger can't be read right now."
+        ask = st.get("ask")
+        if not ask or st["answer"] or (st["verdict"] or {}).get("verdict", "forward") != "forward":
+            return f"There is no waiting ask {ask_id}."
+        what = approvals.shown(self.ledger, ask) if ask.get("preview_sha256") else {"text": "(no exact command came with it)", "problem": ""}
+        return (f"{ask_id} from {ask.get('from')} ({ask.get('class')}), to {ask.get('target')}: {ask.get('title')}\n"
+                f"This is exactly what it covers:\n{what['text']}\n" + (f"Problem: {what['problem']}.\n" if what["problem"] else "")
+                + ("To decide, send one of these lines by itself:\n" + approvals.answer_lines(ask_id) if st["verdict"] else
+                   "Your orchestrator hasn't passed this one to you yet."))
 
     def _worker_ask_is_real(self, ask: dict, by: str) -> bool:
         """The ask came from the run that is this card's newest one, on a live card of the approver's
@@ -845,7 +875,7 @@ class Desk:
         if t2:
             lines.append(f"Your list (T2, open {len(t2)}):")
             for r in t2:
-                lines.append(f"- #{r['id']} {r['title'][:160]} (open {watches.ago(now - float(r['created_at']))})")
+                lines.append(f"- #{r['id']} {r['title'][:160]} (open {watches.ago(now - float(r['created_at']))}; answer: {_how(r)})")
         blocked, parked = self.blocked_split()
         if blocked:
             lines.append(f"Waiting on you ({len(blocked)}):")
@@ -1154,10 +1184,20 @@ def _line(r: Any) -> str:
     return f"- #{r['id']} [{tag}] {r['title']}{extra}{note}"
 
 
+def _how(r: Any) -> str:
+    """How he answers an item only he can close, on one line."""
+    return f"yes {r['ref']} or no {r['ref']}" if r["source"] == "approval_ask" else f"start your message with #{r['id']}"
+
+
 def _notice(r: Any, channel: str, prefix: str = "") -> str:
+    if r["tier"] == "T2" and r["source"] == "approval_ask":
+        lead = "Relay it word for word" if channel == "phone" else "Show it to the user word for word, now"
+        return (f"{MARKER} Notice for the user only. {lead}, all of it, add nothing, and take no other action:\n"
+                f"{prefix}{r['title']}. {r['note']}\nTo decide, he sends one of these lines by itself:\n{approvals.answer_lines(r['ref'])}")
+    how = f". To answer, {_how(r)}" if r["tier"] == "T2" else ""
     if channel == "phone":
         return (f"{MARKER} Notice for the user only. Relay it as written, add nothing else (no list of other open "
                 f"items), and take no other action: "
-                f"{prefix}{r['title']}{'. ' + r['note'] if r['note'] else ''}")
+                f"{prefix}{r['title']}{'. ' + r['note'] if r['note'] else ''}{how}")
     return (f"{MARKER} Tell the user now, in one or two plain lines, then carry on: "
-            f"{prefix}{r['title']}{'. ' + r['note'] if r['note'] else ''}")
+            f"{prefix}{r['title']}{'. ' + r['note'] if r['note'] else ''}{how}")

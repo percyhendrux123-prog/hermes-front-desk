@@ -39,7 +39,7 @@ class AskCase(DeskCase):
         self.board = FakeBoard()
         self.desk = Desk(store=Store(self.tmp / "desk.db"), settings=lambda: self.cfg, deliver=self.sent,
                          state_db=self.state_db, clock=self.clock, board=self.board, ledger=self.ledger)
-        self.desk.heard = lambda quote, since: True
+        self.hears(self.desk)
 
     def ask(self, frm="helper", **over):
         args = {"class": "send", "target": "@warmlead", "title": "Reply to a warm DM with the price link",
@@ -125,8 +125,7 @@ class Verdicts(AskCase):
     def test_forward_is_t2_and_closes_only_with_his_words(self):
         self.at_desk(minutes_ago=60)  # away: the forward goes to his phone chat
         aid = self.ask()
-        self.assertFalse(self.desk.verdict(aid, "owner_answer", by="default", quote="yes",
-                                           owner_decision="approve")["ok"])  # not forwarded yet
+        self.assertFalse(self.desk.verdict(aid, "owner_answer", by="default")["ok"])  # not forwarded yet
         res = self.desk.verdict(aid, "forward", by="default", owner_item=3, note="cold first contact")
         self.assertTrue(res["ok"], res)
         ev = self.event(aid)
@@ -135,15 +134,15 @@ class Verdicts(AskCase):
         self.assertEqual(self.board.unblocked, [])              # still waiting on the boss
         self.assertIn("waiting on his word", self.board.comments[-1][1])
         self.assertTrue(any(aid in t for t in self.sent.to(PHONE_KEY)))
-        self.assertFalse(self.desk.verdict(aid, "owner_answer", by="default", quote="",
-                                           owner_decision="approve")["ok"])
-        res = self.desk.verdict(aid, "owner_answer", by="default", quote="Yes send it", owner_decision="approve")
+        self.assertFalse(self.desk.verdict(aid, "owner_answer", by="default")["ok"])
+        self.says(f"Yes {aid}")
+        res = self.desk.verdict(aid, "owner_answer", by="default")
         self.assertTrue(res["ok"], res)
         a = self.rows()[-1]
-        self.assertEqual((a["row"], a["by"], a["quote"], a["verdict"]), ("owner_answer", "owner", "Yes send it", "approve"))
+        self.assertEqual((a["row"], a["by"], a["quote"], a["verdict"]), ("owner_answer", "owner", f"Yes {aid}", "approve"))
         ev = self.event(aid)
         self.assertIsNotNone(ev["answered_at"])
-        self.assertEqual(ev["answer_quote"], "Yes send it")
+        self.assertEqual(ev["answer_quote"], f"Yes {aid}")
         self.assertEqual(self.board.unblocked, ["t_abc123"])
         self.assertEqual(self.desk.open_t2(), [])
 

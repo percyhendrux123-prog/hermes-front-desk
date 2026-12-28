@@ -144,7 +144,8 @@ class Plugin:
         )
         self.tickets = _proof.Tickets(*self._proof_settings(ctx))
         self.words = _proof.Words()
-        self.desk.heard = lambda quote, since: self.words.heard(quote, since, time.time())
+        self.desk.his_answer = lambda ask_id, since: self.words.answer(ask_id, since, time.time())
+        self.desk.his_reply = lambda number, since: self.words.reply(number, since, time.time())
         self._pump_lock = threading.Lock()
         self._last_pump = 0.0
         self._probed = False
@@ -158,13 +159,20 @@ class Plugin:
         ok = isinstance(minutes, int) and not isinstance(minutes, bool) and 1 <= minutes <= 120
         return str(get("verdict_sessions", "app") or "app"), (minutes if ok else 15) * 60
 
+    def _sent_by_a_client(self) -> bool:
+        """Did a connected client send the turn that is running? Hermes names one only for input that came in over
+        a client's connection. For a turn it started itself, and in an older Hermes, there is none: not him."""
+        read = getattr(self.ctx, "turn_client", None) or getattr(self.ps, "turn_client", None)
+        client = read() if callable(read) else None
+        return isinstance(client, dict) and bool(client.get("name"))
+
     def _person_typed(self, key: str, surface: str, message: str, viewers: Optional[list]) -> None:
         """A person's own message in a local session makes the verdict ticket for that session."""
-        phone = (phone_target(self.settings()) or {}).get("session_key")
-        own_phone = surface not in LOCAL_SURFACES and bool(phone) and key == phone
-        if not (surface in LOCAL_SURFACES or own_phone) or not message.strip() or message.lstrip().startswith(MARKER):
+        if surface not in LOCAL_SURFACES or not message.strip() or message.lstrip().startswith(MARKER):
             return
         try:
+            if not self._sent_by_a_client():
+                return
             fork = getattr(self.ctx, "fork_origin", None)
             if callable(fork) and fork():
                 return
@@ -175,8 +183,19 @@ class Plugin:
         if _workerguard.kanban_env():
             return
         now = time.time()
-        if self.tickets.person_typed(key, now, viewers=viewers, source=source, phone=own_phone):
+        if self.tickets.person_typed(key, now, viewers=viewers, source=source):
             self.words.add(message, now)
+
+    def _phone_typed(self, source: Any, event: Any) -> None:
+        """The same for his phone chat, from the message as the chat service delivered it. A turn in that chat proves
+        nothing: a goal, a loop or a plugin can start one there."""
+        key = (phone_target(self.settings()) or {}).get("session_key") or ""
+        text = str(getattr(event, "text", "") or "")
+        if not text.strip() or text.lstrip().startswith(MARKER) or not _proof.his_phone(key, source, event):
+            return
+        now = time.time()
+        if self.tickets.person_typed(key, now, viewers=None, phone=True):
+            self.words.add(text, now)
 
     @staticmethod
     def _boss_names(ctx) -> tuple:
@@ -332,12 +351,13 @@ class Plugin:
         self.kick()
 
     def on_gateway_message(self, event: Any = None, **kw: Any) -> None:
-        """Observer only: never skips or rewrites a message, never touches disk here (the pump
-        thread matches and stores it). Keeps no message text."""
+        """Observer only: never skips or rewrites a message. The pump thread matches and stores it. Keeps no
+        message text, except his own from his phone chat, in memory, to read his answers."""
         try:
             src = getattr(event, "source", None)
             if src is None:
                 return None
+            self._phone_typed(src, event)
             platform = getattr(getattr(src, "platform", ""), "value", None) or str(getattr(src, "platform", ""))
             sender = str(getattr(src, "user_name", "") or getattr(event, "user_name", "") or "")
             sender_id = str(getattr(src, "user_id", "") or getattr(event, "user_id", "") or "")
@@ -390,8 +410,7 @@ class Plugin:
             return json.dumps({"ok": False, "error": "event_id must be the escalation number"})
         res = self.desk.triage(eid, str(args.get("decision") or ""), str(args.get("note") or ""),
                                urgent=bool(args.get("urgent")), in_live_session=in_live,
-                               viewers_now=self._viewers() if in_live else None,
-                               quote=str(args.get("quote") or ""))
+                               viewers_now=self._viewers() if in_live else None)
         return json.dumps(res)
 
     def tool_verdict(self, args: dict, **kw: Any) -> str:
@@ -427,7 +446,6 @@ class Plugin:
             str(args.get("ask_id") or ""), str(args.get("verdict") or ""), by=by, proof=self.tickets.record(key, now),
             gate_rule=str(args.get("gate_rule") or ""), note=str(args.get("note") or ""),
             evidence=args.get("evidence"), owner_item=args.get("owner_item"), until=str(args.get("until") or ""),
-            quote=str(args.get("quote") or ""), owner_decision=str(args.get("owner_decision") or ""),
             # self-approval of a worker's ask only from a session that is not itself a kanban worker
             self_ok=True)
         self.kick(force=True)
@@ -458,6 +476,15 @@ class Plugin:
     # -- /notify
     def cmd_notify(self, raw_args: str = "", **kw: Any) -> str:
         text = (raw_args or "").strip()
+        platform = str(kw.get("platform") or "")
+        if platform and platform not in LOCAL_SURFACES:  # a chat: only his own phone chat, never somebody else's
+            phone = (phone_target(self.settings()) or {}).get("session_key")
+            if not phone or kw.get("session_key") != phone:
+                return ("/notify works at the computer or in your own chat, the one set as phone.session_key in the settings "
+                        "file. Nothing changed.")
+        m = notify_cmd.SHOW_ASK.match(text)
+        if m:
+            return self.desk.ask_for_his_eyes("ASK-" + m.group(1).lower())
         try:
             current = settings_mod.load(self.settings_path)
         except Exception as exc:
@@ -524,8 +551,8 @@ ESCALATE_SCHEMA = {
         "class": {"type": "string", "enum": ["send", "spend", "spin", "scrub", "rules"],
                   "description": "approval_ask only: the class of the action."},
         "target": {"type": "string", "description": "approval_ask only: who or what it touches (screen names)."},
-        "preview": {"type": "string", "description": ("approval_ask only: the exact text or command. Kept "
-                                                      "only as a sha256, never stored. No secrets.")},
+        "preview": {"type": "string", "description": ("approval_ask only: the exact text or command, and nothing else. The "
+                                                      "approver reads it. Kept in a private file until decided. No secrets.")},
         "evidence": {"type": "array", "items": {"type": "string"},
                      "description": "approval_ask only: proof pointers (card comment, file path, test id)."},
         "card": {"type": "string", "description": "approval_ask only: your card id, so the verdict lands there."},
@@ -543,7 +570,8 @@ VERDICT_SCHEMA = {
     "name": "front_desk_verdict",
     "description": ("The orchestrator's one verdict on an approval ask (ASK-...), inside your approval rules. "
                     "'approve' or 'refuse' with the rule it rests on; 'forward' for the boss's list (give "
-                    "owner_item); 'owner_answer' once he has answered a forward, with his exact words. Every "
+                    "owner_item); 'owner_answer' once he has answered a forward: he sends 'yes ASK-...' or 'no ASK-...' by "
+                    "itself, and the desk reads his decision from that message, not from you. Every "
                     "verdict is a signed row in the approvals ledger and a comment on the asker's card. "
                     "Never approve your own ask."),
     "parameters": {"type": "object", "properties": {
@@ -554,9 +582,6 @@ VERDICT_SCHEMA = {
         "note": {"type": "string"},
         "evidence": {"type": "array", "items": {"type": "string"}},
         "until": {"type": "string", "description": "approve: how long the yes holds. Default 'one execution'."},
-        "quote": {"type": "string", "description": "owner_answer: the boss's own words, exactly."},
-        "owner_decision": {"type": "string", "enum": ["approve", "refuse"],
-                           "description": "owner_answer: what his words decide."},
     }, "required": ["ask_id", "verdict"]},
 }
 SUPPORT_SCHEMA = {
@@ -577,15 +602,13 @@ TRIAGE_SCHEMA = {
     "name": "front_desk_triage",
     "description": ("Decide a front-desk escalation: 'handled' (you dealt with it; the user is not told) or "
                     "'tell_boss' (the user's settings pick the channel and timing). Deciding never sends "
-                    "anything to anyone else and approves nothing."),
+                    "anything to anyone else and approves nothing. A T2 item takes 'handled' only after the user himself "
+                    "sent a message that starts with its number (#12 ...)."),
     "parameters": {"type": "object", "properties": {
         "event_id": {"type": "integer"},
         "decision": {"type": "string", "enum": ["handled", "tell_boss"]},
         "note": {"type": "string", "description": "One line for the log, and for the user if they are told."},
         "urgent": {"type": "boolean", "description": "Tell them now even if the category is digest-level."},
-        "quote": {"type": "string", "description": (
-            "T2 items only: the boss's own words that answer it, quoted exactly. "
-            "A T2 item cannot be marked 'handled' without this.")},
     }, "required": ["event_id", "decision"]},
 }
 STATUS_SCHEMA = {
@@ -610,6 +633,7 @@ def _cli_setup(parser):
     a.add_argument("--card", default="")
     a.add_argument("--evidence", action="append", default=[])
     a.add_argument("--owner-item", type=int, default=None)
+    a.add_argument("--preview-file", default="", help="A file that holds the exact command or text the ask covers, and nothing else.")
     t = sub.add_parser("support", help="Support promise timers: open/ack/resolve/list a ticket.")
     t.add_argument("action", choices=["open", "ack", "resolve", "list"])
     t.add_argument("--ref", default="")
@@ -634,9 +658,16 @@ def _cli_handler(args):
         print(p.tool_escalate({"category": args.category, "title": args.title, "detail": args.detail,
                                "ref": args.ref, "key": args.key}))
     elif args.front_desk_cmd == "ask":
+        preview = ""
+        if args.preview_file:
+            try:
+                preview = _approvals.read_regular(Path(args.preview_file).expanduser(), 64 * 1024).decode("utf-8")
+            except (OSError, ValueError):
+                print(json.dumps({"ok": False, "error": "the preview file can't be read as text; nothing was filed"}))
+                return 1
         print(p.tool_escalate({"kind": "approval_ask", "class": args.ask_class, "target": args.target,
                                "title": args.title, "card": args.card, "evidence": args.evidence,
-                               "owner_item": args.owner_item}))
+                               "owner_item": args.owner_item, "preview": preview}))
     elif args.front_desk_cmd == "support":
         print(p.tool_support({"action": args.action, "ref": args.ref, "tier": args.tier, "title": args.title,
                               "note": args.note}))

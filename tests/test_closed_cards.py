@@ -100,12 +100,13 @@ class T2LiveStatus(DeskCase):
 
     def test_quoted_answer_is_not_overwritten(self):
         eid = self.due_t2("t_q", "blocked")
-        self.assertTrue(self.desk.answer_t2(eid, "Go with B.")["ok"])
+        self.says(f"#{eid} Go with B.")
+        self.assertTrue(self.desk.answer_t2(eid)["ok"])
         self.card("t_q", "done")
         self.desk.reping_t2()
         row = self.desk.store.row(eid)
         self.assertEqual(row["decided_by"], "owner_quote")
-        self.assertEqual(row["answer_quote"], "Go with B.")
+        self.assertEqual(row["answer_quote"], f"#{eid} Go with B.")
 
     def test_non_kanban_t2_untouched_by_board(self):
         self.card("t_1", "done")

@@ -2,7 +2,7 @@
 
 A sub-agent asks (``front_desk_escalate`` kind ``approval_ask``); the orchestrator decides with
 ``front_desk_verdict``: approve, refuse or forward. Forwarded asks are the boss's list (his own
-numbered list) and close only with his own words quoted in a second row.
+numbered list) and close only with his own answer, one line he sends himself, in a second row.
 
 The ledger is one append-only JSON-lines file, owner-only (0600), shared by every profile so an ask
 from any lane reaches the orchestrator's desk. No secrets and no message bodies: a preview is kept
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 from datetime import datetime
 from pathlib import Path
@@ -44,11 +45,16 @@ CLIP = 200
 LOCK_S = 5.0                     # a stuck writer never hangs the desk
 MAX_LEDGER = 64 * 1024 * 1024
 MAX_PREVIEW = 4000               # the approver has to be able to read all of it
+MAX_NAMED = 10                   # files one command may name
 _FILE = re.compile(r"""(?:\$\(cat\s+|(?:--file|--upload|--attachment|--attach|--body-file|-f|-a)[ =]|(?<=[\s=])@)["']?(/[A-Za-z0-9_./-]{1,1024})""")
 
 
-HEARD_HELP = ("those words aren't in a message the boss typed here. Quote him exactly, from his own chat with you; a short "
-              "answer like 'yes' counts only when he typed it after he was asked")
+OWNER_SHOWN = 3000               # what fits in one phone message; he is never asked about more than he can read
+
+
+def answer_lines(ask_id: str) -> str:
+    """What the owner sends, by itself, to decide a forwarded ask."""
+    return f"yes {ask_id}\nno {ask_id}"
 
 
 class AskError(ValueError):
@@ -127,6 +133,20 @@ def drop_preview(ledger: Path, ask_id: str) -> None:
         pass
 
 
+def read_regular(path: Any, limit: int) -> bytes:
+    """Up to ``limit`` bytes of an ordinary file. A pipe or a device could hold the reader for ever."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError("not an ordinary file")
+        return f.read(limit)
+
+
+def visible(text: str) -> str:
+    """The text with every control, direction or invisible character spelled out, so nothing in it can hide."""
+    return "".join(c if c.isprintable() or c in "\n\t\u200d" else f"\\u{ord(c):04x}" for c in text)
+
+
 def shown(ledger: Path, ask: dict) -> dict:
     """What an ask really covers: {"text": for the approver to read, "command_sha256", "files", "problem"}.
 
@@ -134,8 +154,7 @@ def shown(ledger: Path, ask: dict) -> dict:
     when the command and those files are, byte for byte, the ones read here."""
     out = {"text": "", "command_sha256": "", "files": {}, "problem": ""}
     try:
-        with open(_preview_path(ledger, str(ask.get("ask_id"))), "rb") as f:
-            raw = f.read(4 * MAX_PREVIEW + 1)
+        raw = read_regular(_preview_path(ledger, str(ask.get("ask_id"))), 4 * MAX_PREVIEW + 1)
         command = raw.decode("utf-8")
     except (OSError, ValueError):
         out["problem"] = "the ask came without the exact command, so there is nothing to read"
@@ -145,11 +164,13 @@ def shown(ledger: Path, ask: dict) -> dict:
         return out
     if len(command) > MAX_PREVIEW:
         out["problem"] = f"the command is over {MAX_PREVIEW} characters; put the message in a file"
-    parts = [command]
-    for name in dict.fromkeys(_FILE.findall(command)):
+    parts = [visible(command)]
+    names = list(dict.fromkeys(_FILE.findall(command)))
+    if len(names) > MAX_NAMED:
+        out["problem"] = f"it names more than {MAX_NAMED} files"
+    for name in names[:MAX_NAMED]:
         try:
-            with open(name, "rb") as f:
-                data = f.read(4 * 1024 * 1024 + 1)
+            data = read_regular(name, 4 * 1024 * 1024 + 1)
         except OSError:
             out["problem"] = f"it reads {name}, which can't be opened"
             continue
@@ -161,7 +182,7 @@ def shown(ledger: Path, ask: dict) -> dict:
             body, readable = "", False
         if readable and len(body) > MAX_PREVIEW:
             out["problem"] = f"{name} is over {MAX_PREVIEW} characters"
-        parts.append(f"--- {name}:\n" + (body[:MAX_PREVIEW] if readable else f"(not text, {len(data)} bytes; open it before you decide)"))
+        parts.append(f"--- {name}:\n" + (visible(body[:MAX_PREVIEW]) if readable else f"(not text, {len(data)} bytes; open it before you decide)"))
     out["text"] = "\n".join(parts)
     out["command_sha256"] = hashlib.sha256(command.strip().encode("utf-8")).hexdigest()
     return out
@@ -246,7 +267,7 @@ def read(path: Path = LEDGER, offset: int = 0) -> tuple[list[dict], int]:
             r = json.loads(raw)
             if isinstance(r, dict):
                 out.append(owner_fields(r))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return out, offset + end + 1
 
@@ -298,7 +319,7 @@ def make_ask(args: dict, *, from_profile: str, now: float, tz=None, asker_task: 
 
 
 def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int], gate_rule: str,
-                  quote: str = "", decision: str = "", self_ok: bool = False, heard: bool = False) -> Optional[str]:
+                  answered: bool = False, self_ok: bool = False) -> Optional[str]:
     """The hard lines. None = allowed; else the plain-English reason it is not."""
     ask = st.get("ask")
     if ask is None:
@@ -309,12 +330,10 @@ def check_verdict(st: dict, verdict: str, *, by: str, owner_item: Optional[int],
             return "only a forwarded ask takes the boss's answer"
         if st.get("answer"):
             return "this ask already has the boss's answer"
-        if not quote.strip():
-            return "the boss's answer is recorded only with his own words quoted"
-        if not heard:
-            return HEARD_HELP
-        if decision not in ("approve", "refuse"):
-            return "owner_decision must be 'approve' or 'refuse' (what his words decide)"
+        if not answered:
+            return ("he hasn't answered this one. He decides by sending one of these lines by itself, in his own chat with "
+                    f"you:\n{answer_lines(str(ask.get('ask_id')))}\nNothing else he says counts as his answer, and a yes "
+                    "stops counting once he writes something else")
         return None
     if verdict not in VERDICTS:
         return f"verdict must be one of {', '.join(VERDICTS)} or owner_answer"

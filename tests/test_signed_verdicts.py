@@ -33,7 +33,8 @@ class SignedVerdicts(AskCase):
     def test_forwarded_answer_is_signed(self):
         aid = self.ask(evidence=["send_key:abc123abc123abc123abc123"], owner_item=2)
         self.desk.verdict(aid, "forward", by="default", owner_item=2, gate_rule="rule 2")
-        res = self.desk.verdict(aid, "owner_answer", by="default", quote="yes send it", owner_decision="approve")
+        self.says(f"yes {aid}")
+        res = self.desk.verdict(aid, "owner_answer", by="default")
         self.assertTrue(res["ok"], res)
         a = [r for r in self.rows() if r["row"] == "owner_answer"][0]
         self.assertEqual(a["sig"], approvals.signature(a, approvals.load_key(self.ledger)))

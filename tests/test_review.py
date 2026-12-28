@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,7 +14,7 @@ from helpers import PHONE_KEY, DeskCase
 from test_approvals import AskCase
 from test_reply_to_ask import drop
 from test_verdict_proof import APP, Proof
-from front_desk import approvals, proof
+from front_desk import approvals
 
 KEY = "send_key:" + "ab" * 12
 STRANGER = "agent:main:telegram:dm:999999"
@@ -98,59 +99,10 @@ class WhereVerdictsComeFrom(Proof):
         p.settings_path.parent.mkdir(parents=True, exist_ok=True)
         p.settings_path.write_text(json.dumps({"phone": {"session_key": PHONE_KEY}}))
         ctx._surface, ps.current_key = "telegram", PHONE_KEY
-        self.typed(ctx, surface="telegram")
+        src = types.SimpleNamespace(platform="telegram", chat_id="100000001", chat_type="dm", user_id="100000001")
+        ctx.hooks["pre_gateway_dispatch"](event=types.SimpleNamespace(source=src, text="go ahead", message_id="1"))
         self.assertTrue(self.verdict(p)["ok"])
         self.assertEqual(json.loads(self.ledger.read_text().splitlines()[-1])["proof"]["client"], "chat")
-
-    def forwarded(self, p):
-        aid = self.ask(p)
-        res = json.loads(p.tool_verdict({"ask_id": aid, "verdict": "forward", "owner_item": 3}))
-        self.assertTrue(res["ok"], res)
-        return aid
-
-    def answer(self, p, aid, quote):
-        return json.loads(p.tool_verdict({"ask_id": aid, "verdict": "owner_answer", "owner_decision": "approve", "quote": quote}))
-
-    def test_words_nobody_said_release_nothing(self):
-        ctx, p, _ = self.plugin()
-        self.typed(ctx, "what is waiting?")
-        aid = self.forwarded(p)
-        self.assertIn("aren't in a message", self.answer(p, aid, "yes send it")["error"])
-        self.typed(ctx, "Yes, send it. Thanks")
-        self.assertFalse(self.answer(p, aid, "yes send everything")["ok"])
-        self.assertTrue(self.answer(p, aid, "Yes, send it.")["ok"])
-
-    def test_words_added_while_a_turn_runs_count(self):
-        ctx, p, _ = self.plugin()
-        self.typed(ctx, "what is waiting?")
-        aid = self.forwarded(p)
-        ctx.hooks["on_steer_drained"](text="yes send it", platform="desktop", stage="after_tools")
-        self.assertTrue(self.answer(p, aid, "yes send it")["ok"])
-
-    def test_a_t2_item_closes_only_on_his_words(self):
-        ctx, p, _ = self.plugin()
-        self.typed(ctx, "morning")
-        eid = p.desk.store.add(key="k", category="card_needs_input", level="interrupt", override=False, title="pick one", detail="",
-                               source="kanban", ref="t_1", person="", status="notify", now=time.time() - 1)
-        p.desk.store.transition(eid, ("notify",), tier="T2", status="notify")
-        self.assertFalse(p.desk.triage(eid, "handled", quote="go with offer A")["ok"])
-        self.typed(ctx, "Go with offer A please")
-        self.assertTrue(p.desk.triage(eid, "handled", quote="go with offer A")["ok"])
-
-
-class OwnWords(unittest.TestCase):
-    def test_which_words_count(self):
-        w = proof.Words()
-        w.add("Yes, send it to Dana", 1000)
-        w.add("yesterday was fine", 5000)
-        self.assertTrue(w.heard("send it to Dana", 1500, 2000))    # three words or more, said shortly before the question
-        self.assertFalse(w.heard("yes", 1500, 2000))               # could have answered something else
-        self.assertFalse(w.heard("yes", 4000, 6000))               # 'yesterday' is not 'yes'
-        self.assertFalse(w.heard("send it to Dana", 9000, 9100))   # over an hour before
-        self.assertFalse(w.heard("send it to Dana", 0, 1000 + 25 * 3600))
-        self.assertFalse(w.heard("", 0, 1001))
-        w.add("Yes", 2100)
-        self.assertTrue(w.heard("yes.", 2000, 2200))
 
 
 class Drops(DeskCase):

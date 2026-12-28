@@ -20,6 +20,7 @@ class FakeCtx:
         self.hooks, self.tools, self.commands, self.cli = {}, {}, {}, {}
         self.injected = []
         self._surface = surface
+        self.client = {"name": "hermes-desktop", "kind": "desktop"}  # what turn_client() returns; None on an automatic turn
         self.cron_run = None  # what current_cron_execution() returns; a run object inside a cron job
         if viewers is not None:
             self.session_viewers = lambda: viewers
@@ -45,6 +46,11 @@ class FakeCtx:
 
     def session_surface(self):
         return self._surface
+
+    def turn_client(self):
+        if isinstance(self.client, Exception):
+            raise self.client
+        return self.client
 
     def current_cron_execution(self):  # a method on the real PluginContext, as in Hermes v0.23.4
         return self.cron_run
