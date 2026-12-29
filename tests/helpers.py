@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+if "/." in os.path.realpath(tempfile.gettempdir()):  # a standing approval never takes files from a hidden folder
+    os.environ["TMPDIR"], tempfile.tempdir = "/tmp", None
+
 from front_desk import settings as settings_mod  # noqa: E402
 
 try:
@@ -24,6 +27,7 @@ except ImportError:  # bare Python: YAML-only tests skip with this message, the 
 NO_YAML = "PyYAML not installed; run: uv run --no-project --python 3.12 --with pyyaml --with ruamel.yaml==0.18.16 python -m unittest discover -s tests"
 from front_desk.desk import Desk  # noqa: E402
 from front_desk.policy import Event  # noqa: E402
+from front_desk.proof import Words  # noqa: E402
 from front_desk.store import Store  # noqa: E402
 
 TZ = "America/Chicago"
@@ -70,13 +74,24 @@ class DeskCase(unittest.TestCase):
     full_presence = False
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="fd-test-", dir=os.environ.get("TMPDIR") or tempfile.gettempdir()))
+        self.tmp = Path(tempfile.mkdtemp(prefix="fd-test-", dir=os.environ.get("TMPDIR") or tempfile.gettempdir())).resolve()
         self.clock = Clock(at(14))
         self.sent = Recorder()
         self.cfg = base_settings()
         self.state_db = self.tmp / "state.db"
         self.desk = Desk(store=Store(self.tmp / "desk.db"), settings=lambda: self.cfg, deliver=self.sent,
                          state_db=self.state_db, full_presence=self.full_presence, clock=self.clock)
+
+        self.hears(self.desk)
+
+    def hears(self, desk):
+        """What he types in these tests goes through the same reader the plugin uses."""
+        self.words = Words()
+        desk.his_answer = lambda ask_id, since: self.words.answer(ask_id, since, self.clock())
+        desk.his_reply = lambda number, since: self.words.reply(number, since, self.clock())
+
+    def says(self, text):
+        self.words.add(text, self.clock())
 
     # presence helpers
     def make_state_db(self, user_input_at: float | None, source: str = "desktop", content: str = "hi"):

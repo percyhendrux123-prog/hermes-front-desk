@@ -1,6 +1,6 @@
 name: front-desk
 label: Front Desk
-version: 0.2.0
+version: 0.5.0
 manifest_version: 2
 api_version: 1
 description: >
@@ -11,7 +11,9 @@ description: >
   your phone chat when you're away and it's urgent, otherwise the morning brief. A check every few
   hours runs your standing watches and stays silent unless something needs you. Edit the settings
   in plain words with /notify, including corrections with a reason. Money and approval sends are
-  locked: they always reach you. Never messages anyone but you and approves nothing.
+  locked: they always reach you. Never messages anyone but you. Approval asks (kind approval_ask) go
+  to the orchestrator, whose verdict (front_desk_verdict) is one signed row in an append-only ledger; only
+  forwards on your own list reach you. Support promise timers escalate a missed promise.
 author: Deploy Axiom
 license: MIT
 tags: [notifications, escalation, triage, kanban, orchestrator, presence]
@@ -23,13 +25,42 @@ provides_hooks:
   - kanban_task_completed
   - on_kanban_dispatch_tick
   - pre_gateway_dispatch
+  - on_steer_drained
+  - pre_api_request
 provides_tools:
   - front_desk_escalate
   - front_desk_triage
   - front_desk_status
+  - front_desk_verdict
+  - front_desk_support
 config_schema:
   settings_path:
     type: string
     default: ""
     label: Settings file
     description: "Where your notification settings live. Empty = <hermes home>/plugin-data/front-desk/settings.yaml."
+  orchestrator_profile:
+    type: string
+    default: "default"
+    label: Orchestrator profile
+    description: "The one profile whose sessions may give approval verdicts (front_desk_verdict)."
+  ledger_path:
+    type: string
+    default: ""
+    label: Approvals ledger
+    description: "Append-only verdict ledger shared by every profile. Empty = an approvals.jsonl already in a folder under ~/.hermes, else ~/.hermes/approvals/approvals.jsonl."
+  verdict_sessions:
+    type: string
+    default: "app"
+    label: Where verdicts may come from
+    description: "app = a chat you typed in while the Hermes app reported your activity. typed = any local chat somebody typed in, terminals included; a script can open one of those itself."
+  verdict_minutes:
+    type: integer
+    default: 15
+    label: Minutes a verdict is possible after your last input
+    description: "1 to 120. After that, asks wait until you type in the orchestrator's chat again."
+  boss_names:
+    type: list
+    default: []
+    label: What your agents call you
+    description: "When set, \"Waiting on you\" lists only blocked cards whose reason names you. Empty = every card blocked on a person."

@@ -231,7 +231,9 @@ HELP = """I didn't change anything. Try one of these:
 /notify that could have waited, vendor updates only matter when a date changes
 /notify yes                (saves the rule it just offered)
 /notify forget rule 1
-/notify answered Dana Reyes"""
+/notify answered Dana Reyes
+/notify show ASK-1a2b3c4d   (exactly what a waiting ask covers)
+/notify standing                  (what may go without asking you)"""
 
 
 # -- corrections: "that could have waited, <why>" -------------------------------------------
@@ -240,6 +242,7 @@ _CORRECTION = re.compile(
     r"|^(?:that|this|it)\s+(?:should|could)\s+(?:have\s+)?(?:been|gone)\s+in\s+the\s+(?:morning\s+)?(?:brief|digest)\b"
     r"|^(?:that|this|it)\s+(?:wasn'?t|was not)\s+urgent\b", re.I)
 _LEAD = re.compile(r"^\s*(?:until|till|for)\s+(?:the\s+)?(?:morning\s+)?(?:brief|digest|morning)\b[\s,.;:-]*", re.I)
+SHOW_ASK = re.compile(r"^show ASK-([0-9a-f]{8})$", re.I)
 YES = re.compile(r"^(?:yes|yes,? save it|save it|confirm|ok save it)\.?$", re.I)
 FORGET = re.compile(r"^(?:forget|delete|remove|undo) rule\s+(\d+)$", re.I)
 ANSWERED = re.compile(r"^(?:i\s+)?(?:answered|replied to)\s+(.+?)\.?$", re.I)

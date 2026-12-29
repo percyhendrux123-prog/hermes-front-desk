@@ -20,6 +20,7 @@ class FakeCtx:
         self.hooks, self.tools, self.commands, self.cli = {}, {}, {}, {}
         self.injected = []
         self._surface = surface
+        self.client = {"name": "hermes-desktop", "kind": "desktop"}  # what turn_client() returns; None on an automatic turn
         self.cron_run = None  # what current_cron_execution() returns; a run object inside a cron job
         if viewers is not None:
             self.session_viewers = lambda: viewers
@@ -46,6 +47,11 @@ class FakeCtx:
     def session_surface(self):
         return self._surface
 
+    def turn_client(self):
+        if isinstance(self.client, Exception):
+            raise self.client
+        return self.client
+
     def current_cron_execution(self):  # a method on the real PluginContext, as in Hermes v0.23.4
         return self.cron_run
 
@@ -71,6 +77,7 @@ def load_plugin(ctx, *, with_viewers_module=False, session_key="agent:main:local
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    mod._approvals.LEDGER = home / "ledger" / "approvals.jsonl"  # never the real one
     mod.register(ctx)
     return mod, mod._PLUGIN, ps, home
 
@@ -123,7 +130,7 @@ class Wiring(unittest.TestCase):
         self.assertIn(f"#{out['id']}", res["context"])
 
     def test_a_desktop_turn_records_the_live_session_and_viewers(self):
-        # A677: the real ctx has current_cron_execution() as a method; its bound method is always
+        # the real ctx has current_cron_execution() as a method; its bound method is always
         # truthy, so reading it without calling it made every desktop turn look like a cron run.
         ctx = FakeCtx(viewers=[{"idle_seconds": 1}])
         _, p, _, _ = load_plugin(ctx)
